@@ -7,7 +7,7 @@
 
 Visor de imágenes y reproductor de video para Windows, escrito en C++ nativo. Cada foto o video flota sobre el escritorio, que se sigue viendo detrás de un oscurecimiento, y una biblioteca junta recientes, favoritos, álbumes y carpetas. Es un tributo al visor de fotos de Picasa 3. La interfaz está en español y funciona sin cuentas ni conexión.
 
-Esta es la versión 2. Reemplaza a Chrono 1, que estaba hecho con Tauri y WebView2: ahora es un solo ejecutable que no necesita instalar ningún componente aparte.
+Es un solo ejecutable: no necesita instalar ningún componente aparte.
 
 ## Qué incluye
 
@@ -26,7 +26,7 @@ Esta es la versión 2. Reemplaza a Chrono 1, que estaba hecho con Tauri y WebVie
 
 El instalador está en la [última versión publicada](https://github.com/fleshsounds/chrono/releases/latest): `Chrono_2.0.2_x64-setup.exe`. No está firmado, así que Windows puede mostrar un aviso antes de abrirlo.
 
-Es por usuario y no pide permisos de administrador. Registra los formatos admitidos y "Abrir con Chrono"; qué programa abre cada tipo de archivo se sigue eligiendo en la Configuración de Windows. Si Chrono 1 está instalado, ocupa su lugar y deja sus datos como estaban.
+Es por usuario y no pide permisos de administrador. Registra los formatos admitidos y "Abrir con Chrono"; qué programa abre cada tipo de archivo se sigue eligiendo en la Configuración de Windows.
 
 Chrono guarda su biblioteca en `%APPDATA%\UMA Applications\Chrono 2` y las miniaturas en `%LOCALAPPDATA%\UMA Applications\Chrono 2\cache` (1 GiB como máximo).
 
