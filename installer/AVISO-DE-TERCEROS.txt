@@ -1,0 +1,17 @@
+Chrono reproduce video con un programa libre de terceros, incluido sin modificaciones:
+
+libmpv (libmpv-2.dll)
+  mpv v0.41.0-1180-ge9aac03ab, compilado sin las partes GPL (-Dgpl=false), con licencia LGPL,
+  versión 2.1 o posterior (lgpl-2.1.txt). Lleva dentro las bibliotecas de FFmpeg, compiladas con
+  licencia LGPL, versión 3 o posterior (lgpl-3.0.txt, que se apoya en gpl-3.0.txt).
+  Código fuente: https://github.com/mpv-player/mpv/tree/e9aac03ab
+                 https://github.com/FFmpeg/FFmpeg
+  Compilación usada: https://github.com/zhongfly/mpv-winbuild/releases/tag/2026-10-15-e9aac03ab8
+  (archivo mpv-dev-lgpl-x86_64-20261015-git-e9aac03ab8.7z)
+
+Chrono lo carga desde su carpeta de instalación, así que podés reemplazarlo por otra versión
+compatible.
+
+Los sonidos de Chrono se leen con una parte de Opus (libopus 1.5.2), incluida dentro del programa, con
+licencia BSD (opus.txt).
+  Código fuente: https://opus-codec.org

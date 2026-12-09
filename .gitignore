@@ -1,0 +1,7 @@
+build/
+vendor/
+release/
+artifacts/
+node_modules/
+__pycache__/
+*.log
