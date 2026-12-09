@@ -24,7 +24,9 @@ Esta es la versión 2. Reemplaza a Chrono 1, que estaba hecho con Tauri y WebVie
 
 ## Instalar
 
-El instalador es por usuario y no pide permisos de administrador. Registra los formatos admitidos y "Abrir con Chrono"; qué programa abre cada tipo de archivo se sigue eligiendo en la Configuración de Windows. Si Chrono 1 está instalado, ocupa su lugar y deja sus datos como estaban.
+El instalador está en la [última versión publicada](https://github.com/fleshsounds/chrono/releases/latest): `Chrono_2.0.2_x64-setup.exe`. No está firmado, así que Windows puede mostrar un aviso antes de abrirlo.
+
+Es por usuario y no pide permisos de administrador. Registra los formatos admitidos y "Abrir con Chrono"; qué programa abre cada tipo de archivo se sigue eligiendo en la Configuración de Windows. Si Chrono 1 está instalado, ocupa su lugar y deja sus datos como estaban.
 
 Chrono guarda su biblioteca en `%APPDATA%\UMA Applications\Chrono 2` y las miniaturas en `%LOCALAPPDATA%\UMA Applications\Chrono 2\cache` (1 GiB como máximo).
 
