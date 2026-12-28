@@ -5,6 +5,7 @@
 #include "shaders/edit_blur.h"
 #include "shaders/edit_copy.h"
 #include "shaders/edit_finish.h"
+#include "shaders/edit_premultiplied.h"
 #include "shaders/edit_vertex.h"
 
 namespace edit {
@@ -26,21 +27,33 @@ struct Renderer::Pass {
 
 namespace {
 
-const wchar_t* kGaveUp = L"La placa de video no pudo dibujar la foto. Probá guardar de nuevo.";
+
+// The blur is drawn at most four times smaller, and samples at most 64 texels either way.
+constexpr double kMaxBlurStep = 4, kMaxBlurTaps = 64;
+// Saving draws tiles of at most 2048 px (and at least 256, whatever the card says).
+constexpr int kMaxTile = 2048, kMinTile = 256;
 
 // How far Suave and Resplandor spread, and how fine Nitidez is, in full pixels.
 double blurSigma(const Size& s) { return std::hypot(s.w, s.h) * 0.004; }
 double sharpSigma(const Size& s) { return std::max(0.8, std::hypot(s.w, s.h) / 3000); }
 bool needsBlur(const Edit& e) { return e.effect(Soft) || e.effect(Glow); }
 
-D3D11_TEXTURE2D_DESC describe(UINT w, UINT h, UINT bind) {
+D3D11_TEXTURE2D_DESC describe(UINT w, UINT h, UINT bind, DXGI_FORMAT format = DXGI_FORMAT_B8G8R8A8_UNORM) {
   D3D11_TEXTURE2D_DESC d{};
   d.Width = w;
   d.Height = h;
   d.MipLevels = d.ArraySize = 1;
-  d.Format = DXGI_FORMAT_B8G8R8A8_UNORM;
+  d.Format = format;
   d.SampleDesc.Count = 1;
   d.BindFlags = bind;
+  return d;
+}
+
+// A texture the processor reads back.
+D3D11_TEXTURE2D_DESC describeStaging(UINT w, UINT h) {
+  D3D11_TEXTURE2D_DESC d = describe(w, h, 0);
+  d.Usage = D3D11_USAGE_STAGING;
+  d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
   return d;
 }
 
@@ -67,6 +80,7 @@ bool Renderer::init(ID3D11Device* device) {
   raster.CullMode = D3D11_CULL_NONE;
   raster.DepthClipEnable = TRUE;
   return SUCCEEDED(device->CreateVertexShader(edit_vertex, sizeof edit_vertex, nullptr, &vertex_)) &&
+         SUCCEEDED(device->CreatePixelShader(edit_premultiplied, sizeof edit_premultiplied, nullptr, &premultiplied_)) &&
          SUCCEEDED(device->CreatePixelShader(edit_base, sizeof edit_base, nullptr, &base_)) &&
          SUCCEEDED(device->CreatePixelShader(edit_copy, sizeof edit_copy, nullptr, &copy_)) &&
          SUCCEEDED(device->CreatePixelShader(edit_blur, sizeof edit_blur, nullptr, &blur_)) &&
@@ -94,12 +108,11 @@ UINT Renderer::maxSide() const {
                                                                         : D3D10_REQ_TEXTURE2D_U_OR_V_DIMENSION;
 }
 
-bool Renderer::size(Target& t, UINT w, UINT h) {
-  if (t.texture && t.w == w && t.h == h) return true;
+bool Renderer::make(Target& t, const D3D11_TEXTURE2D_DESC& d) {
   t = {};
-  const auto d = describe(w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-  t.w = w;
-  t.h = h;
+  t.w = d.Width;
+  t.h = d.Height;
+  t.format = d.Format;
   if (SUCCEEDED(device_->CreateTexture2D(&d, nullptr, &t.texture)) &&
       SUCCEEDED(device_->CreateRenderTargetView(t.texture.Get(), nullptr, &t.target)) &&
       SUCCEEDED(device_->CreateShaderResourceView(t.texture.Get(), nullptr, &t.view)))
@@ -108,22 +121,34 @@ bool Renderer::size(Target& t, UINT w, UINT h) {
   return false;
 }
 
+bool Renderer::ensureSize(Target& t, UINT w, UINT h, DXGI_FORMAT format) {
+  if (t.texture && t.w == w && t.h == h && t.format == format) return true;
+  return make(t, describe(w, h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, format));
+}
+
+ComPtr<ID3D11ShaderResourceView> Renderer::upload(const Upright& photo, const RECT& part, bool withSmaller) {
+  auto d = describe(UINT(part.right - part.left), UINT(part.bottom - part.top),
+                    D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET, photo.alpha ? kPremultiplied : kPlain);
+  if (withSmaller) {
+    d.MipLevels = 0;
+    d.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
+  }
+  Target source, plain;
+  if (!make(source, d) || (photo.alpha && !ensureSize(plain, d.Width, d.Height))) return nullptr;
+  context_->UpdateSubresource(photo.alpha ? plain.texture.Get() : source.texture.Get(), 0, nullptr,
+                              &photo.bgra[(size_t(part.top) * photo.w + part.left) * 4], photo.w * 4, 0);
+  // (premultiplied on the card, which takes no time from the window)
+  if (photo.alpha) pass(premultiplied_.Get(), {}, plain.view.Get(), nullptr, source);
+  if (withSmaller) context_->GenerateMips(source.view.Get());
+  return source.view;
+}
+
 bool Renderer::setPhoto(const Upright& photo, UINT width, UINT height) {
   source_.Reset();
   width_ = width;
   height_ = height;
-  auto d = describe(photo.w, photo.h, D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET);
-  d.MipLevels = 0;
-  d.MiscFlags = D3D11_RESOURCE_MISC_GENERATE_MIPS;
-  ComPtr<ID3D11Texture2D> texture;
-  ComPtr<ID3D11ShaderResourceView> view;
-  if (FAILED(device_->CreateTexture2D(&d, nullptr, &texture)) ||
-      FAILED(device_->CreateShaderResourceView(texture.Get(), nullptr, &view)))
-    return false;
-  context_->UpdateSubresource(texture.Get(), 0, nullptr, photo.bgra.data(), photo.w * 4, 0);
-  context_->GenerateMips(view.Get());
-  source_ = view;
-  return true;
+  source_ = upload(photo, {0, 0, LONG(photo.w), LONG(photo.h)}, true);
+  return source_ != nullptr;
 }
 
 void Renderer::pass(ID3D11PixelShader* shader, const Pass& constants, ID3D11ShaderResourceView* image,
@@ -170,23 +195,25 @@ bool Renderer::run(const Edit& edit, ID3D11ShaderResourceView* source, const Aff
     p.size[0] = float(t.w);
     p.size[1] = float(t.h);
   };
+  D3D11_SHADER_RESOURCE_VIEW_DESC photo{};
+  source->GetDesc(&photo);
   // The geometry and Luz y color.
   Target& base = targets_[0];
-  if (!size(base, place.w, place.h)) return false;
+  if (!ensureSize(base, place.w, place.h, photo.Format)) return false;
   sized(base);
   pass(base_.Get(), p, source, nullptr, base);
   // Suave and Resplandor: a blurred copy, made smaller first when it spreads far.
   ID3D11ShaderResourceView* blurred = nullptr;
   if (needsBlur(edit)) {
     const double sigma = blurSigma(place.full) * place.scale;
-    const double step = std::min(4.0, std::max(1.0, std::floor(sigma / 2)));
+    const double step = std::min(kMaxBlurStep, std::max(1.0, std::floor(sigma / 2)));
     const UINT w = UINT(std::max(1.0, jsRound(place.w / step))), h = UINT(std::max(1.0, jsRound(place.h / step)));
     Target &reduced = targets_[1], &across = targets_[2];
-    if (!size(reduced, w, h) || !size(across, w, h)) return false;
+    if (!ensureSize(reduced, w, h, photo.Format) || !ensureSize(across, w, h, photo.Format)) return false;
     sized(reduced);
     pass(copy_.Get(), p, base.view.Get(), nullptr, reduced);
     p.sigma = float(std::max(0.5, sigma / step));
-    p.taps = int(std::min(64.0, std::ceil(3 * sigma / step)));
+    p.taps = int(std::min(kMaxBlurTaps, std::ceil(3 * sigma / step)));
     p.step[0] = float(1.0 / w);
     pass(blur_.Get(), p, reduced.view.Get(), nullptr, across);
     p.step[0] = 0;
@@ -213,7 +240,7 @@ bool Renderer::draw(const Edit& view, double scale, ComPtr<ID3D11Texture2D>& int
   D3D11_TEXTURE2D_DESC had{};
   if (into) into->GetDesc(&had);
   if (had.Width == end.w && had.Height == end.h) end.texture = into;
-  else if (!size(end, end.w, end.h)) return false;
+  else if (!ensureSize(end, end.w, end.h)) return false;
   if (!end.target && FAILED(device_->CreateRenderTargetView(end.texture.Get(), nullptr, &end.target))) return false;
   into = end.texture;
   const Affine map = compose(sourceMap(view, width_, height_), {1.0 / width_, 0, 0, 1.0 / height_, 0, 0});
@@ -225,9 +252,7 @@ bool Renderer::read(ID3D11Texture2D* texture, Upright& out) {
   texture->GetDesc(&d);
   out.w = d.Width;
   out.h = d.Height;
-  d = describe(d.Width, d.Height, 0);
-  d.Usage = D3D11_USAGE_STAGING;
-  d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  d = describeStaging(d.Width, d.Height);
   ComPtr<ID3D11Texture2D> staging;
   if (FAILED(device_->CreateTexture2D(&d, nullptr, &staging))) return false;
   context_->CopyResource(staging.Get(), texture);
@@ -249,7 +274,7 @@ std::wstring Renderer::full(const Upright& photo, const Edit& edit, Upright& res
   result.bgra.resize(size_t(result.w) * result.h * 4);
   const Affine map = sourceMap(edit, photo.w, photo.h);
   const int margin = needsBlur(edit) ? int(std::ceil(3 * blurSigma(out))) + 8 : 6;
-  const int tile = std::max(256, std::min(2048, int(maxSide()) - 2 * margin));
+  const int tile = std::max(kMinTile, std::min(kMaxTile, int(maxSide()) - 2 * margin));
   const int W = int(result.w), H = int(result.h);
   Target end;
   ComPtr<ID3D11Texture2D> staging;
@@ -268,41 +293,31 @@ std::wstring Renderer::full(const Upright& photo, const Edit& edit, Upright& res
       const int sx = std::max(0, int(std::floor(x0)) - 2), sy = std::max(0, int(std::floor(y0)) - 2);
       const int sw = std::min(int(photo.w), int(std::ceil(x1)) + 2) - sx;
       const int sh = std::min(int(photo.h), int(std::ceil(y1)) + 2) - sy;
-      const auto part = describe(UINT(sw), UINT(sh), D3D11_BIND_SHADER_RESOURCE);
-      D3D11_SUBRESOURCE_DATA data{};
-      data.pSysMem = &photo.bgra[(size_t(sy) * photo.w + sx) * 4];
-      data.SysMemPitch = photo.w * 4;
-      ComPtr<ID3D11Texture2D> texture;
-      ComPtr<ID3D11ShaderResourceView> source;
-      if (FAILED(device_->CreateTexture2D(&part, &data, &texture)) ||
-          FAILED(device_->CreateShaderResourceView(texture.Get(), nullptr, &source)) ||
-          !size(end, UINT(w), UINT(h)))
-        return kGaveUp;
+      const ComPtr<ID3D11ShaderResourceView> source = upload(photo, {sx, sy, sx + sw, sy + sh}, false);
+      if (!source || !ensureSize(end, UINT(w), UINT(h))) return say::cardGaveUp();
       const Affine toUv{1.0 / sw, 0, 0, 1.0 / sh, -double(sx) / sw, -double(sy) / sh};
       if (!run(edit, source.Get(), compose(map, toUv),
                {UINT(w), UINT(h), double(left), double(top), 1, out, false}, end))
-        return kGaveUp;
+        return say::cardGaveUp();
       // The tile without its margin.
       D3D11_TEXTURE2D_DESC had{};
       if (staging) staging->GetDesc(&had);
       if (had.Width != UINT(tw) || had.Height != UINT(th)) {
-        auto d = describe(UINT(tw), UINT(th), 0);
-        d.Usage = D3D11_USAGE_STAGING;
-        d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+        const auto d = describeStaging(UINT(tw), UINT(th));
         staging.Reset();
-        if (FAILED(device_->CreateTexture2D(&d, nullptr, &staging))) return kGaveUp;
+        if (FAILED(device_->CreateTexture2D(&d, nullptr, &staging))) return say::cardGaveUp();
       }
       const D3D11_BOX box{UINT(margin), UINT(margin), 0, UINT(margin + tw), UINT(margin + th), 1};
       context_->CopySubresourceRegion(staging.Get(), 0, 0, 0, 0, end.texture.Get(), 0, &box);
       D3D11_MAPPED_SUBRESOURCE rows{};
-      if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &rows))) return kGaveUp;
+      if (FAILED(context_->Map(staging.Get(), 0, D3D11_MAP_READ, 0, &rows))) return say::cardGaveUp();
       for (int y = 0; y < th; y++)
         memcpy(&result.bgra[(size_t(ty + y) * W + tx) * 4], static_cast<uint8_t*>(rows.pData) + size_t(y) * rows.RowPitch,
                size_t(tw) * 4);
       context_->Unmap(staging.Get(), 0);
     }
   // A card that gave up on the way may have read back black: nothing is saved then.
-  return device_->GetDeviceRemovedReason() == S_OK ? L"" : kGaveUp;
+  return device_->GetDeviceRemovedReason() == S_OK ? L"" : say::cardGaveUp();
 }
 
 }  // namespace edit

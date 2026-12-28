@@ -2,28 +2,36 @@
 
 #include "thumbs.h"
 
-#include <wincodec.h>
-
 #include <fstream>
 
 namespace {
 
-uint64_t idOf(const Entry& e) {
-  uint64_t h = 1469598103934665603ull;
-  for (wchar_t c : thumbKey(e)) {
-    h ^= uint64_t(c);
-    h *= 1099511628211ull;
-  }
-  return h;
-}
+// Past this many kept, they start over: the files on show are read again in a moment.
+constexpr size_t kMostKept = 250000;
+// The shapes read are sent to the window this many at a time (and when the queue empties).
+constexpr size_t kNewsBatch = 48;
+// What a photo that cannot be read counts as: a landscape.
+constexpr float kUnreadPhoto = 1.5f;
 
-std::wstring fileName() {
+// Matroska's element ids (EBML): the file's header, the segment, its tracks, a track, its picture,
+// and a cluster, where the video itself begins; and the picture's fields.
+constexpr uint32_t kEbmlHeader = 0x1A45DFA3, kSegment = 0x18538067, kTracks = 0x1654AE6B, kTrackEntry = 0xAE,
+                   kVideoSettings = 0xE0, kCluster = 0x1F43B675;
+constexpr uint32_t kPixelWidth = 0xB0, kPixelHeight = 0xBA, kDisplayWidth = 0x54B0, kDisplayHeight = 0x54BA,
+                   kDisplayUnit = 0x54B2;
+
+uint64_t idOf(const Entry& e) { return fnv1a(thumbKey(e)); }
+
+// A shape that can be true (a strip a hundred times longer than wide is not).
+bool plausible(float shape) { return shape > 0.01f && shape < 100; }
+
+std::wstring shapesFile() {
   const std::wstring beside = cachePath(L"", L"bin");  // (the cache's folder, from any file of it)
   return beside.substr(0, beside.rfind(L'\\') + 1) + L"formas.bin";
 }
 
-// Width over height as it shows, from the file's header: 0 when it cannot be read.
-float read(const std::wstring& path) {
+// A photo's width over height as it shows, from the file's header: 0 when it cannot be read.
+float readPhoto(const std::wstring& path) {
   IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
   ComPtr<IWICBitmapFrameDecode> frame;
@@ -110,7 +118,8 @@ float readMp4(const File& f) {
         !f.read(hdlr.at, kind, 12) || be32(kind + 8) != tag("vide"))
       continue;
     if (!findBox(f, trak.at, trak.end, tag("tkhd"), tkhd) || !f.read(tkhd.at, head, 1)) return 0;
-    // (Its dates and duration are twice as long in version 1.)
+    // tkhd: its matrix (nine 32-bit numbers), then its width and height in 16.16. (Its dates and
+    // duration before them are twice as long in version 1.)
     const uint64_t matrix = tkhd.at + (head[0] == 1 ? 52 : 40);
     if (matrix + 44 > tkhd.end || !f.read(matrix, head, 44)) return 0;
     const double w = be32(head + 36) / 65536.0, h = be32(head + 40) / 65536.0;
@@ -154,6 +163,23 @@ uint64_t number(const uint8_t* p, uint64_t size) {
   return v;
 }
 
+// A track's picture: its display size in pixels or as a proportion, or else its pixels'.
+float pictureShape(Ebml video) {
+  uint64_t n = 0, w = 0, h = 0, dw = 0, dh = 0, unit = 0;
+  for (uint32_t field; (field = video.next(n)) != 0; video.p += n) {
+    if (n > uint64_t(video.end - video.p)) return 0;
+    const uint64_t v = number(video.p, n);
+    if (field == kPixelWidth) w = v;
+    if (field == kPixelHeight) h = v;
+    if (field == kDisplayWidth) dw = v;
+    if (field == kDisplayHeight) dh = v;
+    if (field == kDisplayUnit) unit = v;
+  }
+  // (Its display size in pixels or as a proportion; in centimeters or inches it says nothing.)
+  if (dw && dh && (unit == 0 || unit == 3)) return float(double(dw) / double(dh));
+  return w && h ? float(double(w) / double(h)) : 0;
+}
+
 float readMatroska(const File& f) {
   // The tracks come before the video itself, after the file's own notes: within its first MiB, or
   // it is left to the thumbnail.
@@ -161,35 +187,21 @@ float readMatroska(const File& f) {
   if (data.size() < 64 || !f.read(0, data.data(), DWORD(data.size()))) return 0;
   Ebml top{data.data(), data.data() + data.size()};
   uint64_t size = 0;
-  if (top.next(size) != 0x1A45DFA3) return 0;
+  if (top.next(size) != kEbmlHeader) return 0;
   top.p += std::min<uint64_t>(size, uint64_t(top.end - top.p));
-  if (top.next(size) != 0x18538067) return 0;  // the segment
+  if (top.next(size) != kSegment) return 0;
   for (uint32_t id; (id = top.next(size)) != 0; top.p += size) {
-    if (id == 0x1F43B675 || size > uint64_t(top.end - top.p)) return 0;  // (a cluster: the video has begun)
-    if (id != 0x1654AE6B) continue;                                      // the tracks
+    if (id == kCluster || size > uint64_t(top.end - top.p)) return 0;
+    if (id != kTracks) continue;
     Ebml tracks{top.p, top.p + size};
     for (uint32_t entry; (entry = tracks.next(size)) != 0; tracks.p += size) {
       if (size > uint64_t(tracks.end - tracks.p)) return 0;
-      if (entry != 0xAE) continue;
+      if (entry != kTrackEntry) continue;
       Ebml track{tracks.p, tracks.p + size};
       uint64_t s = 0;
       for (uint32_t part; (part = track.next(s)) != 0; track.p += s) {
         if (s > uint64_t(track.end - track.p)) return 0;
-        if (part != 0xE0) continue;  // its picture
-        Ebml video{track.p, track.p + s};
-        uint64_t n = 0, w = 0, h = 0, dw = 0, dh = 0, unit = 0;
-        for (uint32_t field; (field = video.next(n)) != 0; video.p += n) {
-          if (n > uint64_t(video.end - video.p)) return 0;
-          const uint64_t v = number(video.p, n);
-          if (field == 0xB0) w = v;
-          if (field == 0xBA) h = v;
-          if (field == 0x54B0) dw = v;
-          if (field == 0x54BA) dh = v;
-          if (field == 0x54B2) unit = v;
-        }
-        // (Its display size in pixels or as a proportion; in centimeters or inches it says nothing.)
-        if (dw && dh && (unit == 0 || unit == 3)) return float(double(dw) / double(dh));
-        return w && h ? float(double(w) / double(h)) : 0;
+        if (part == kVideoSettings) return pictureShape({track.p, track.p + s});
       }
     }
     return 0;
@@ -203,7 +215,7 @@ float readVideo(const std::wstring& path) {
   const File f(path);
   uint8_t head[12];
   if (!f.read(0, head, 12)) return 0;
-  if (be32(head) == 0x1A45DFA3) return readMatroska(f);
+  if (be32(head) == kEbmlHeader) return readMatroska(f);
   const uint32_t first = be32(head + 4);
   for (const char* known : {"ftyp", "moov", "mdat", "free", "skip", "wide", "pnot"})
     if (first == tag(known)) return readMp4(f);
@@ -215,11 +227,11 @@ float readVideo(const std::wstring& path) {
 void Shapes::start(HWND hwnd) {
   hwnd_ = hwnd;
   // What was learned before: pairs of a file's id and its shape.
-  std::ifstream in(fileName(), std::ios::binary);
+  std::ifstream in(shapesFile(), std::ios::binary);
   uint64_t id = 0;
   float shape = 0;
   while (in.read(reinterpret_cast<char*>(&id), sizeof id) && in.read(reinterpret_cast<char*>(&shape), sizeof shape))
-    if (shape > 0.01f && shape < 100) known_[id] = shape;
+    if (plausible(shape)) known_[id] = shape;
   thread_ = std::thread([this] { run(); });
 }
 
@@ -232,9 +244,8 @@ void Shapes::stop() {
   wake_.notify_all();
   if (thread_.joinable()) thread_.join();
   if (!changed_) return;
-  // (Past a quarter of a million, it starts over: the files on show are read again in a moment.)
-  if (known_.size() > 250000) known_.clear();
-  const std::wstring file = fileName(), tmp = file + L".tmp";
+  if (known_.size() > kMostKept) known_.clear();
+  const std::wstring file = shapesFile(), tmp = file + L".tmp";
   {
     std::ofstream out(tmp, std::ios::binary | std::ios::trunc);
     for (auto& [id, shape] : known_) {
@@ -251,7 +262,7 @@ float Shapes::of(const Entry& e) const {
 }
 
 bool Shapes::learn(const Entry& e, float shape) {
-  if (!(shape > 0.01f && shape < 100)) return false;
+  if (!plausible(shape)) return false;
   float& known = known_[idOf(e)];
   if (std::fabs(known - shape) < 0.004f) return false;
   known = shape;
@@ -270,8 +281,9 @@ void Shapes::take(News* raw) {
 void Shapes::want(const std::vector<Entry>& files) {
   std::vector<Asked> queue;
   for (auto it = files.rbegin(); it != files.rend(); ++it) {
-    // (A drawing's comes with its thumbnail, and so does that of a video that could not be read here.)
-    if (it->ext == L"svg") continue;
+    // (A drawing's comes with its thumbnail, and so does that of a video that could not be read here,
+    // or of a file that would be downloaded to read it.)
+    if (it->ext == L"svg" || onlineOnly(*it)) continue;
     const uint64_t id = idOf(*it);
     if (!known_.count(id) && !unread_.count(id)) queue.push_back({id, it->path, isVideo(it->ext)});
   }
@@ -307,9 +319,9 @@ void Shapes::run() {
     }
     // A photo that cannot be read counts as a landscape, so it is not asked for again and again; a
     // video's shape is then left to its thumbnail (0).
-    const float shape = next.video ? readVideo(next.path) : read(next.path);
-    news->push_back({next.id, shape > 0 ? shape : next.video ? 0 : 1.5f});
-    if (news->size() >= 48) send();
+    const float shape = next.video ? readVideo(next.path) : readPhoto(next.path);
+    news->push_back({next.id, shape > 0 ? shape : next.video ? 0 : kUnreadPhoto});
+    if (news->size() >= kNewsBatch) send();
   }
   releaseWic();
   CoUninitialize();

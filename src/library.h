@@ -6,6 +6,7 @@
 #include "bar_order.h"
 #include "gfx.h"
 #include "image.h"
+#include "listing.h"
 #include "player.h"
 #include "settings.h"
 #include "shapes.h"
@@ -16,10 +17,10 @@
 
 #include <array>
 #include <map>
+#include <optional>
 #include <set>
 
 constexpr wchar_t kLibraryClass[] = L"UMA.Chrono2.Library";
-constexpr UINT WM_APP_LISTED = WM_APP + 4;  // lParam: Listed* (the window takes ownership)
 
 enum class TabKind { Recent, Favorites, Album, Folder };
 
@@ -29,17 +30,6 @@ struct Tab {
   std::wstring key() const;
   static Tab parse(const std::wstring& key);
   bool operator==(const Tab& o) const { return kind == o.kind && id == o.id; }
-};
-
-// What a worker found on disk: the library's files that still exist, how many photos each folder
-// has (-1 while it cannot be read), and the folder on show listed.
-struct Listed {
-  uint64_t generation = 0;
-  std::map<std::wstring, Entry> files;
-  std::map<std::wstring, int> counts;
-  std::wstring folder;
-  bool folderOk = false;
-  std::vector<Entry> folderFiles;
 };
 
 // What the mouse is on.
@@ -129,9 +119,13 @@ struct ThumbImage {
   float w = 0, h = 0;
   bool failed = false;
   bool rough = false;   // the small picture kept inside the photo, until its thumbnail comes
+  bool again = false;   // it failed, and is asked for once more
   double duration = 0;  // a video's, in seconds
   uint64_t used = 0;
 };
+
+// Cambiar tamaño's choices, in % of the photo's width.
+constexpr std::array<int, 3> kResizePresets{25, 50, 75};
 
 // A dialog over the library: naming an album (folded bar, or "Nuevo álbum…" from a photo's
 // menu) or confirming that one goes.
@@ -191,17 +185,13 @@ struct SettingsWindow {
   std::wstring failed;  // Windows did not open its page
 };
 
-// The colors "Acerca de Chrono" and the intro share with the rest of the library (its palette is in
-// library_draw.cpp).
-struct Ink {
-  D2D1_COLOR_F text, muted, glassStrong, glassBorder, highlight, hover, accent, accentSoft, shadow1, shadow2;
-  float sheen;
-};
+struct BarFill;
 
 class Library {
  public:
   bool create(bool offscreen = false);  // offscreen: test mode, never shown
   void finish() { gfx_.finish(); }
+  uint64_t videoMemory() const { return gfx_.videoMemory(); }
   // For the tests: of the cards in view, how many have no picture yet and how many only a rough one.
   void seen(int& cards, int& empty, int& rough) const;
   void capture(const std::wstring& png, bool alpha = false) {  // test mode: saves the next frame
@@ -254,15 +244,44 @@ class Library {
 
  private:
   static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
+  // The window's messages, in turns: each group answers its own, and the rest go to Windows.
   LRESULT handle(UINT msg, WPARAM wp, LPARAM lp);
+  bool introTakes(UINT msg);
+  std::optional<LRESULT> workerMessage(UINT msg, WPARAM wp, LPARAM lp);
+  std::optional<LRESULT> frameMessage(UINT msg, WPARAM wp, LPARAM lp);
+  std::optional<LRESULT> windowMessage(UINT msg, WPARAM wp, LPARAM lp);
+  std::optional<LRESULT> mouseMessage(UINT msg, WPARAM wp, LPARAM lp);
+  std::optional<LRESULT> keyMessage(UINT msg, WPARAM wp, LPARAM lp);
   LRESULT hitTest(int x, int y);
+  D2D1_POINT_2F pointOf(LPARAM lp) const;  // a mouse message's place in the window, in DIPs
+  void onMaximizeHover(LPARAM lp);
+  void onSize(WPARAM kind, LPARAM lp);
+  void onDpiChanged(WPARAM wp, const RECT* suggested);
+  void onTimer(UINT_PTR id);
+  void onClose();
+  void rememberWindow();
+  void openStartTab();
+  void onMouseMove(WPARAM wp, LPARAM lp);
+  void onLeftDown(UINT msg, WPARAM wp, LPARAM lp);
+  void onWheel(float notches, LPARAM lp);
+  void onKeyDown(WPARAM vk, bool repeat);
+  bool menuKey(WPARAM vk);
 
   // Data.
-  void onListed(Listed* l);
-  void onThumb(Thumb* t);
+  void onListed(Listed* part);
+  void stopWaiting();                 // for a drive that does not answer
+  bool known(const Tab& tab) const;  // whether all that is in it has been looked up
+  bool folderOutOfReach(const std::wstring& folder) const;
+  void keepKnown(const std::vector<std::wstring>& paths);  // of the cards, for the tabs that take them in
+  void retryFailed();
+  void onThumb(Thumb* thumb);
   void pick(const Tab& tab);
-  void rebuild(bool together);  // the list on show changed
+  void rebuild(bool together) { showFiles(filesOf(selected_), together); }  // the list on show changed
+  void showFiles(std::vector<Entry> files, bool together);
+  // As they show with no other order picked; none for a folder.
+  std::vector<std::wstring> pathsOf(const Tab& tab) const;
   std::vector<Entry> filesOf(const Tab& tab) const;
+  int cardAt(const std::wstring& path) const;  // the card of a file, or -1
   std::wstring titleOf(const Tab& tab) const;
   bool sortable() const;
   std::wstring orderOf(const Tab& tab) const;
@@ -277,6 +296,9 @@ class Library {
   uint64_t chosenClock_ = 0;
   WPARAM pressKeys_ = 0;  // Ctrl and Mayús as the mouse went down
   float pressX_ = 0, pressY_ = 0;  // where it went down
+  std::wstring pressedPath_;       // the photo it went down on
+  bool pressMoved_ = false;        // the photos moved since
+  void followPress();
   WPARAM moveKeys_ = 0;            // the buttons held, while a mouse move is answered
   // A photo or a video carried out of the window to another program (library.cpp, dragOut).
   void dragOut(int card);
@@ -292,10 +314,26 @@ class Library {
   void save();
 
   // Layout and input.
-  void layout();
+  void layout();  // on every move of the mouse: nothing in it may take long
+  void cardRegions(const RectF& content);
+  void sectionRegions(const RectF& content);
+  float linkWidth(const std::wstring& label);
+  void barRegions();
+  void headerRegions();
+  void dialogRegions();
   void layoutBar();
+  void fillAlbums(BarFill& fill);
+  void fillFolders(BarFill& fill);
+  void fillLibrary(BarFill& fill);
+  // How many of them still exist (0 while some are still to be looked up).
+  int present(const std::vector<std::wstring>& paths) const;
+  void scrollBarContents(float scrolled, bool folded);
+  void slideIndicator(float scrolled);
   void layoutGrid();
+  int firstInView() const;  // the first card on screen, even in part (-1: none)
+  void layoutInPlace(const std::function<void()>& change);
   float barWidth() const;
+  bool barIconsOnly() const { return barWidth() < 100; }  // folded, or in a narrow window
   // The mosaic (library_mosaic.cpp; Ajustes › Biblioteca › Miniaturas, "Mostrar las fotos enteras"): rows as
   // wide as the page, each photo in its own shape.
   bool mosaic() const { return !settings_.cropThumbs; }
@@ -313,17 +351,27 @@ class Library {
   float padTop() const { return slim() ? 20.f : 24.f; }
   float padBottom() const { return slim() ? 20.f : 32.f; }
   float titleEnd() const { return padTop() + 39; }
+  float bannerRoom() const { return bannerH_ > 0 ? bannerH_ + 20 : 0; }  // the error banner, over the photos
   RectF contentRect() const;
   float contentHeight() const;
   float maxScroll() const;
+  float gridThumbTop(const RectF& content, float length) const;  // the photos' scroll bar capsule's
   void scrollTo(float y, bool smooth);
   HotId hitAt(float x, float y) const;
   bool inMenu(float x, float y) const;
   RectF bannerRect() const;
   void mouseMove(float x, float y);
+  bool mouseDrags(float x, float y);
+  void dragScrollbar(float y);
+  void mouseTouches(const HotId& under, int card);
   void mouseDown(float x, float y, WPARAM keys = 0);
+  bool pressTakesKeys(float x, float y);
   void mouseUp(float x, float y);
   void activate(const HotId& id);
+  void pickRow(int row);  // a tab of the side bar
+  void clickCard(int card);
+  void pickPreset(int preset);
+  UINT presetWidth(int preset) const;
   void openSortMenu(Hot owner);
   void openMenu(std::vector<MenuItem> items, float x, float y, bool end, Hot owner = Hot::None);
   void closeMenu();
@@ -350,6 +398,9 @@ class Library {
   void relayBar(const std::function<void()>& change);  // the photos glide to where it leaves them
   void barScrollTo(float y, bool smooth);
   void revealBar(const HotId& id);
+  HotId rowOf(const Tab& tab) const;
+  void keepKeysOnTab();
+  void followTab();
   static std::wstring barId(const Tab& tab);
   std::vector<std::wstring> orderedIds(const std::wstring& group) const;
   void applyOrder(const std::wstring& group, const std::vector<std::wstring>& ids);
@@ -374,6 +425,8 @@ class Library {
   void notify(const std::wstring& text, bool busy = false);  // busy: stays, with a spinner
   void openResize(const std::wstring& path);
   void onAction(struct ActionDone* done);
+  void onStore(StoreNews news);
+  void tellStore();
   void changed();  // the library's data changed: save, list again, and redraw
   TextField* activeField();
   void layoutDialog();
@@ -390,26 +443,67 @@ class Library {
   void hideTip();
   void updateCursor();
 
-  // Drawing (library_draw.cpp).
+  // Drawing (library_draw.cpp). A frame: what moves with the clock goes on, then either the header
+  // alone over the frame before (at rest) or the whole window.
+  float advanceTo(double t);  // returns the window's opacity
+  bool headerAlone(float fade);
+  bool drawHeaderAlone(double t, bool wait);
+  void layoutFrame(double t);
+  bool photosRest(double t) const;
+  void restartGraphics();
+  void drawWholeFrame(double t, bool wait);
   void drawSky();
   void drawFrame(double t);
+  struct FrameUnder;
+  void drawFrameUnder(ID2D1PathGeometry* outline);
+  FrameUnder blurFrameUnder(ID2D1PathGeometry* outline);
+  void paintFrameUnder(ID2D1DeviceContext5* d, const FrameUnder& under, ID2D1PathGeometry* outline);
+  void drawFrameTint(ID2D1PathGeometry* outline);
+  void drawHeaderWaves(ID2D1PathGeometry* outline);
+  ComPtr<ID2D1LinearGradientBrush> gloss(const RectF& box);  // glass's glossy top half
   void drawTitlebar(double t);
   void drawHeader(double t);
+  void drawButtonTint(const RectF& r, bool key, float hover);
+  void drawBarTab(double t);  // "Mostrar la barra", under the header
   void drawBar(double t);
+  void drawBarIndicator(double t);
+  void drawBarBlocks(double t);
+  float beforeWave(double t, const RectF& box, float room) const;
   void drawPill(const RectF& r, bool key);  // the highlight of the tab on show
   void drawBarRow(const BarRow& r, double t);
   void drawBarTitle(size_t i, double t);
   void drawGhost(double t);  // what is dragged, on its pane of glass
   D2D1::Matrix3x2F motionOf(const std::wstring& key, const RectF& box, double t) const;
   void drawContent(double t);
+  void drawSectionTitle(double t, const RectF& content, float sy);
+  void drawSectionLinks(double t);
+  void drawClearQuestion(double t, float sy);
+  void drawGrid(double t, const RectF& content);
   float gridOffset(double t) const;
   void bakeCards(double t);
+  std::array<float, 6> restKeyOf(const Card& c, const ThumbImage& img, float fx, float fy) const;
+  struct CardMotion {
+    float opacity = 1, dx = 0, dy = 0, scale = 1;
+  };
+  std::optional<CardMotion> cardMotion(const Card& c, double t) const;
   void drawCard(Card& c, double t, float ox, float oy);
+  void drawCardButtons(Card& c, const RectF& r, bool keyedHere, double t);
+  struct CardBubble {
+    int which;  // the heart, Mostrar en la carpeta or Quitar
+    bool favorite, choosing;
+    float hover, alpha;
+  };
+  void drawCardBubble(const RectF& br, const CardBubble& bubble);
   struct CardLook {
     float lift = 0, shadow = 0, back = 1;
     bool hovered = false, picked = false, out = false, chosen = false;
   };
   void drawCardBody(Card& c, const RectF& r, ThumbImage* img, const CardLook& look, double t);
+  void drawCardPhoto(const RectF& r, ThumbImage* img, double t);
+  void drawCardMark(const RectF& r);
+  void drawCardTag(const RectF& box, const Baked& content, float height);
+  void drawVideoTime(const RectF& r, const ThumbImage* img);
+  void drawPlayOrb(Card& c, const RectF& r, const CardLook& look, double t);
   void drawEmpty(double t);
   void drawScrollbar(double t);
   void drawCapsule(const RectF& lane, float opacity = 1);
@@ -422,10 +516,21 @@ class Library {
   void drawField(TextField& f, bool focused, double t, bool invalid);  // in the library's look
   void drawBanner(double t);
   void drawToast(double t);
+  void drawSpinner(D2D1_POINT_2F c, double t);
+  void drawGlassShadow(const RectF& r);
   void drawDialog(double t);
+  void drawDialogBackdrop(float fade);
+  void drawDialogClose(const RectF& close, double t);
+  void drawHelpDialog(double t);
+  void drawFormDialog(double t);
+  std::wstring dialogHeading() const;
+  void drawNameForm(float x, float y, float inner, double t);
+  void drawResizeForm(float x, float y, float inner, double t);
+  void drawResizeChoice(double t);
   void drawTip(double t);
-  void drawHelp(double t, float x, float y, float inner);
-  float helpHeight(float inner);
+  void drawHelp(float x, float y, float inner);
+  void drawKeyCap(const wchar_t* text, float right, float top);
+  float helpHeight();
   void keyGlow(const RectF& r, float radius, const std::vector<BoxShadow>& glow);  // what the keys reach glows
   RectF helpButton() const;
   RectF settingsButton() const;
@@ -435,7 +540,19 @@ class Library {
   void pickPage(int page);
   void changeSettings(const std::function<void(Settings&)>& change);
   void settingRows();      // what the page on show has
+  class SettingRowMaker;
+  void generalRows(SettingRowMaker& add);
+  void libraryRows(SettingRowMaker& add);
+  void viewerRows(SettingRowMaker& add);
   void layoutSettings();
+  float placeSettings(float width);
+  void placeSetting(SettingRow& row, const RectF& at);
+  struct SettingFont {
+    float size;
+    Weight weight;
+    float line;  // a line's height
+  };
+  float textHeightIn(const std::wstring& text, const SettingFont& font, float width);
   void settingRegions();
   RectF settingRect(const HotId& id) const;
   void settingScroll(float y, bool smooth);
@@ -445,10 +562,23 @@ class Library {
   bool settingRelease();
   void settingActivate(const HotId& id);
   bool settingKey(WPARAM vk);
+  void moveSlider(const SettingRow& row, WPARAM vk);
   int sliderAt(const SettingRow& row, float x) const;
+  RectF settingLane() const;
   RectF settingThumb() const;
   void drawSettings(double t);
+  void drawSettingsGlass();
+  void drawSettingTabs(const D2D1::Matrix3x2F& world, double t);
+  void drawSettingTab(int page, const RectF& b);
+  void drawSettingsPage(double t);
+  void drawSettingsClose(const D2D1::Matrix3x2F& world, double t);
   void drawSetting(const SettingRow& row, int at, double t);
+  void drawSwitchRow(const SettingRow& row, int at, double t);
+  void drawSettingText(const SettingRow& row);
+  void drawSwitch(const SettingRow& row, int at, double t);
+  void drawChoice(const SettingRow& row, int at, double t);
+  void drawSlider(const SettingRow& row, int at, double t);
+  void drawSettingButton(const SettingRow& row, int at, double t);
   float settingMove(const char* what, int row, float to, double duration, const Bezier& curve, double t);
 
   // A video that plays on its card while the mouse rests on it (library_clip.cpp).
@@ -472,6 +602,18 @@ class Library {
   bool aboutScroll(float by);
   void layoutAbout();
   void drawAbout(double t);
+  void drawAboutGlass();
+  void drawAboutBubbles(const RectF& inside, double age);
+  void drawCreatorOrb(const D2D1::Matrix3x2F& card, double age);
+  void drawAboutText(const D2D1::Matrix3x2F& card, double age);
+  void drawAboutDivider(const RectF& line, double age);
+  struct AboutButton {
+    HotId id;
+    RectF box;
+    const char* icon;
+    Tween* press;  // its squish
+  };
+  void drawAboutButton(const AboutButton& button, const D2D1::Matrix3x2F& card, double t);
   RectF logoBox() const;
   void drawLogo(float x, double t);
   // A wordmark letter by letter: `pose` says where each one is, from its own center, and `hands`
@@ -480,7 +622,6 @@ class Library {
   void drawLetters(Letters& mark, const struct WordmarkInfo& info, float x, float y, float height,
                    const std::function<D2D1::Matrix3x2F(int letter, D2D1_POINT_2F middle, float& opacity)>& pose,
                    std::initializer_list<float> hands);
-  Ink ink() const;
   void syncSound();  // the theme, Sonidos and Volumen as they are now, and the music they leave
 
   // The keyboard (library_keys.cpp), as in Chrono 1: the arrows go everywhere, Tab does nothing.
@@ -488,9 +629,24 @@ class Library {
   // (`Picked`: it glows and its buttons come out) and opens it the second time, and → goes into its
   // buttons (`Button`).
   enum class KeyMode { On, Picked, Button };
+  struct KeyPress {
+    WPARAM vk;
+    bool repeat;  // a held key's
+    bool again;   // the arrow that just leaned toward nothing, pressed again
+  };
   bool keyDown(WPARAM vk, bool repeat);
   bool gridKey(WPARAM vk, bool repeat);
+  bool standingKey(int at, const KeyPress& key);
+  bool pickedKey(int at, const KeyPress& key);
+  bool buttonKey(int at, const KeyPress& key);
+  bool nudge(int at, const KeyPress& key);
+  void keyBlip(const KeyPress& key);
   bool controlKey(WPARAM vk);
+  void pressControl(const HotId& from);
+  bool headerKey(const std::vector<HotId>& head, const HotId& from, WPARAM vk);
+  bool barKey(const std::vector<HotId>& bar, const HotId& from, WPARAM vk);
+  bool aboveKey(const std::vector<HotId>& above, const HotId& from, WPARAM vk);
+  void menuFromKeys();
   bool dialogKey(WPARAM vk);
   void focusCard(int at, KeyMode mode = KeyMode::On, int button = 0);
   void focusOn(const HotId& id);
@@ -505,12 +661,14 @@ class Library {
   std::vector<HotId> dialogItems() const;
   RectF rectOf(const HotId& id) const;
   HotId beside(const std::vector<HotId>& items, const HotId& from, WPARAM vk) const;
+  HotId closestAcross(const std::vector<HotId>& items, const RectF& from) const;
   HotId overhead(const RectF& from) const;
   void revealCard(int at);
   void pickFile();
   bool keyed(const HotId& id) const { return focus_ == id && focus_.kind != Hot::None; }
+  bool dialogKeyed(const HotId& id) const { return dialog_.keys && dialog_.focus == id; }  // in a dialog
   int cardButtons() const;
-  void drawWordmark(float x, float y, float height, double t, bool light = false);  // Bold, or Light
+  void drawWordmark(float x, float y, float height, bool light = false);  // Bold, or Light
   ComPtr<ID2D1PathGeometry> frameOutline(double t) const;
   float hoverOf(const HotId& id, double t, double duration = 0.16);
   void drawButton(const RectF& r, const std::wstring& label, bool primary, const HotId& id, double t);
@@ -538,14 +696,15 @@ class Library {
 
   // Data.
   Tab selected_;
-  std::map<std::wstring, Entry> files_;  // what exists of the library's files
+  Lister lister_;
+  // The library's files looked up so far: each as it is, or empty once it is gone.
+  std::map<std::wstring, std::optional<Entry>> files_;
   std::map<std::wstring, int> counts_;   // photos per folder
   std::vector<Entry> folderFiles_;       // the folder on show
   std::wstring folderListed_;
-  bool folderListing_ = false;
-  bool listed_ = false;
-  uint64_t generation_ = 0;
-  std::wstring emptyRecents_;
+  bool folderListing_ = false;  // the folder on show is still to be read
+  bool listed_ = false;         // the tab on show has photos, or is known to have none
+  say::Text emptyRecents_ = nullptr;
 
   // The grid.
   std::vector<Card> cards_;
@@ -558,6 +717,7 @@ class Library {
   int around_ = 0;               // the first card on show, as last told to thumbs_
   bool aside_ = false;           // hidden for a viewer: until it is gone, nothing is made ahead of time
   bool rising_ = true;         // the window's first photos rise one by one
+  double riseAt_ = -10;        // since when: those of a slower drive join them
   double swapStart_ = -10;     // another tab: the whole grid rises at once
   // The move to and from the viewer.
   std::wstring outPath_;        // the card whose photo is out in the viewer: only its glass shows
@@ -571,6 +731,12 @@ class Library {
   float scroll_ = 0;
   Tween scrollTween_{0};
   bool overflow_ = false;
+  // The card layoutInPlace keeps where it is: how far into it the view starts (a share of its height,
+  // or the pixels above it when negative), and the scroll that left.
+  struct Place {
+    int card = -1;
+    float into = 0, scroll = 0;
+  } place_;
 
   // The side bar.
   std::vector<BarTitle> barTitles_;
@@ -625,7 +791,9 @@ class Library {
     double time = 0, since = 0;
   };
   std::unique_ptr<Carry> carry_;
+  void dragCarried(Carry& c, double dt, double t);  // one frame of a drag, `dt` ms after the one before
   std::map<std::wstring, BarMotion> barMotion_;  // "t:" and a tab's id, or "b:" and a block's
+  static std::wstring motionKey(bool block, const std::wstring& id) { return (block ? L"b:" : L"t:") + id; }
   double settleUntil_ = -10;
 
   // The section's title row.
@@ -641,10 +809,9 @@ class Library {
   } edit_;
   Dialog dialog_;
   std::wstring error_;  // the banner over the photos
-  Tween errorIn_{1};
+  std::wstring storeNotice_;  // what it said last of library.json (Store::notice)
   float bannerH_ = 0;
   std::wstring toast_;  // a short notice at the bottom ("Ya está en «Viaje».")
-  Tween toastIn_{0};
   bool toastShown_ = false;
   bool toastBusy_ = false;
   int caretPhase_ = -1;  // the caret blinks: a frame when it turns on or off
@@ -687,7 +854,6 @@ class Library {
 
   // Pictures carried in the exe, and the wordmark's clock.
   std::map<int, ComPtr<ID2D1Bitmap1>> assets_;
-  double startTime_ = 0;
   double waveTime_ = 0, waveSeen_ = 0;  // how long the header's waves have drifted, and the last frame's time
   // Drawn once and kept until the size, the scale or the theme change.
   Baked frameUnder_, wordmark_, avatar_, lightMark_;
@@ -723,4 +889,5 @@ class Library {
 
 // A tween's key in `hovers_`.
 std::string hoverKey(const HotId& id);
-constexpr UINT_PTR kTimerTip = 1, kTimerMenu = 2, kTimerToast = 3, kTimerClip = 8, kTimerWarm = 9, kTimerDrag = 10;
+constexpr UINT_PTR kTimerTip = 1, kTimerMenu = 2, kTimerToast = 3, kTimerClip = 8, kTimerWarm = 9, kTimerDrag = 10,
+                   kTimerListing = 11;

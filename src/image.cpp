@@ -1,11 +1,14 @@
 #include "image.h"
 
+#include "animation.h"
 #include "photo_card.h"
+#include "svg.h"
 
-#include <d2d1_3.h>
 #include <propvarutil.h>
 #include <shlwapi.h>
+#include <wincodecsdk.h>
 
+#include <atomic>
 #include <cstring>
 #include <fstream>
 #include <regex>
@@ -17,7 +20,7 @@ namespace {
 // Pixels a decode may hold (v1's media::DECODE_LIMIT): a huge or forged image is refused instead
 // of taking all the memory.
 constexpr uint64_t kDecodeLimit = 512ull << 20;
-// A GIF's frames, all composed ahead, may take this much; past it only its first frame shows.
+// An animation's frames, all composed ahead, may take this much; past it they are made as they show (reel.h).
 constexpr uint64_t kAnimationLimit = 256ull << 20;
 
 const wchar_t* kExtensions[] = {L"jpg", L"jpeg", L"jfif", L"png", L"webp", L"gif",
@@ -27,10 +30,21 @@ const wchar_t* kExtensions[] = {L"jpg", L"jpeg", L"jfif", L"png", L"webp", L"gif
 const wchar_t* kVideoExtensions[] = {L"mp4", L"m4v", L"mkv", L"webm", L"mov", L"avi", L"wmv", L"flv",
                                      L"ts",  L"m2ts", L"mts", L"mpg", L"mpeg", L"3gp", L"ogv"};
 
-const wchar_t* kBroken =
-    L"No se pudo mostrar esta imagen. Puede estar dañada o usar una variante de formato no "
-    L"compatible.";
 
+// A JPEG is copied out this many rows at a time, so one nobody waits for any more can stop.
+constexpr UINT kBandRows = 256;
+// An SVG file past this is not read.
+constexpr size_t kSvgFileLimit = 64u << 20;
+// An animation's light copy is its whole first frame on its canvas, up to this many bytes.
+constexpr uint64_t kStillFrameLimit = 32u << 20;
+// The small picture inside a photo, when its shorter side is smaller, is no use.
+constexpr UINT kRoughMinSide = 80;
+// How far the small picture's shape may be from the photo's before its bars are cut off.
+constexpr double kShapeTolerance = 1.02;
+
+// The EXIF tags read for the info panel.
+constexpr int kTagMake = 271, kTagModel = 272, kTagOrientation = 274, kTagExposure = 33434, kTagFNumber = 33437,
+              kTagIso = 34855, kTagTaken = 36867, kTagFocal = 37386, kTagLens = 42036;
 
 int64_t unixTime(FILETIME ft) {
   ULARGE_INTEGER u;
@@ -39,13 +53,18 @@ int64_t unixTime(FILETIME ft) {
   return int64_t(u.QuadPart / 10000000ull) - 11644473600ll;
 }
 
-thread_local ComPtr<IWICImagingFactory> factory;
+thread_local ComPtr<IWICImagingFactory> threadWic;
 
-IWICImagingFactory* wic() {
-  if (!factory)
-    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
-  return factory.Get();
+// The photo's decoder, from WIC for this thread.
+HRESULT openDecoder(const std::wstring& path, ComPtr<IWICBitmapDecoder>& decoder) {
+  IWICImagingFactory* f = wicFactory();
+  return f ? f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
+                                          WICDecodeMetadataCacheOnDemand, &decoder)
+           : E_FAIL;
 }
+
+// A side `k` times as long, a pixel at least.
+UINT scaledSide(UINT side, double k) { return std::max<UINT>(1, UINT(std::lround(side * k))); }
 
 struct Prop {
   PROPVARIANT v;
@@ -101,6 +120,7 @@ double numberOf(const PROPVARIANT& v) {
 struct Exif {
   IWICMetadataQueryReader* reader;
   std::wstring ifd;  // "/app1/ifd" (JPEG), "/ifd" (TIFF), or empty
+  // `sub`: the tag is in the Exif sub-IFD.
   bool get(int tag, bool sub, const wchar_t* policy, Prop& out) const {
     if (!ifd.empty()) {
       wchar_t name[96];
@@ -110,7 +130,65 @@ struct Exif {
     PropVariantClear(&out.v);
     return query(reader, policy, out);
   }
+  // The tag as text or as a number: empty or 0 when the photo has none.
+  std::wstring text(int tag, bool sub, const wchar_t* policy) const {
+    Prop p;
+    return get(tag, sub, policy, p) ? textOf(p.v) : std::wstring();
+  }
+  double number(int tag, bool sub, const wchar_t* policy) const {
+    Prop p;
+    return get(tag, sub, policy, p) ? numberOf(p.v) : 0;
+  }
 };
+
+// EXIF's date taken as "YYYY:MM:DD HH:MM:SS", whether it comes as text or as a date.
+std::wstring takenOf(const PROPVARIANT& v) {
+  if (v.vt != VT_FILETIME) return textOf(v);
+  SYSTEMTIME st;
+  if (!FileTimeToSystemTime(&v.filetime, &st)) return L"";
+  wchar_t buf[32];
+  swprintf_s(buf, L"%04d:%02d:%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond);
+  return buf;
+}
+
+// The orientation in an EXIF block (a TIFF's header and first directory), 0 when it says none.
+int orientationIn(const uint8_t* exif, size_t size) {
+  const bool little = size && exif[0] == 'I';
+  auto number = [&](size_t at, size_t bytes) {
+    size_t v = 0;
+    for (size_t i = 0; at + bytes <= size && i < bytes; i++) v = v << 8 | exif[at + (little ? bytes - 1 - i : i)];
+    return v;
+  };
+  constexpr size_t kEntry = 12;  // a directory's entries, after how many there are
+  const size_t directory = number(4, 4), entries = number(directory, 2);
+  for (size_t i = 0; i < entries; i++) {
+    const size_t at = directory + 2 + i * kEntry;
+    if (number(at, 2) == kTagOrientation) return int(number(at + 8, 2));
+  }
+  return 0;
+}
+
+// A PNG's own, from its eXIf chunk, which WIC hands over as it is in the file: its size, its name, the
+// EXIF block and a CRC.
+int pngOrientation(IWICBitmapFrameDecode* frame) {
+  constexpr size_t kBefore = 8, kAfter = 4;
+  ComPtr<IWICMetadataBlockReader> blocks;
+  UINT count = 0;
+  if (FAILED(frame->QueryInterface(IID_PPV_ARGS(&blocks))) || FAILED(blocks->GetCount(&count))) return 0;
+  for (UINT i = 0; i < count; i++) {
+    ComPtr<IWICMetadataReader> block;
+    GUID kind{};
+    Prop chunk;
+    if (FAILED(blocks->GetReaderByIndex(i, &block)) || FAILED(block->GetMetadataFormat(&kind)) ||
+        kind != GUID_MetadataFormatUnknown || FAILED(block->GetValueByIndex(0, nullptr, nullptr, &chunk.v)) ||
+        chunk.v.vt != VT_BLOB)
+      continue;
+    const BLOB& b = chunk.v.blob;
+    if (b.cbSize > kBefore + kAfter && !memcmp(b.pBlobData + 4, "eXIf", 4))
+      return orientationIn(b.pBlobData + kBefore, b.cbSize - kBefore - kAfter);
+  }
+  return 0;
+}
 
 void readCamera(IWICBitmapFrameDecode* frame, const GUID& container, Decoded& d) {
   ComPtr<IWICMetadataQueryReader> reader;
@@ -118,44 +196,26 @@ void readCamera(IWICBitmapFrameDecode* frame, const GUID& container, Decoded& d)
   Exif exif{reader.Get(), container == GUID_ContainerFormatJpeg   ? L"/app1/ifd"
                           : container == GUID_ContainerFormatTiff ? L"/ifd"
                                                                   : L""};
-  {
-    Prop p;
-    if (exif.get(274, false, L"System.Photo.Orientation", p)) {
-      const int o = (int)numberOf(p.v);
-      if (o >= 1 && o <= 8) d.orientation = o;
-    }
-  }
+  int o = (int)exif.number(kTagOrientation, false, L"System.Photo.Orientation");
+  if (!o && container == GUID_ContainerFormatPng) o = pngOrientation(frame);
+  if (o >= 1 && o <= 8 && container != GUID_ContainerFormatGif) d.orientation = o;
   Camera& c = d.camera;
-  { Prop p; if (exif.get(271, false, L"System.Photo.CameraManufacturer", p)) c.make = textOf(p.v); }
-  { Prop p; if (exif.get(272, false, L"System.Photo.CameraModel", p)) c.model = textOf(p.v); }
-  { Prop p; if (exif.get(42036, true, L"System.Photo.LensModel", p)) c.lens = textOf(p.v); }
-  { Prop p; if (exif.get(33437, true, L"System.Photo.FNumber", p)) c.aperture = numberOf(p.v); }
-  { Prop p; if (exif.get(33434, true, L"System.Photo.ExposureTime", p)) c.exposure = numberOf(p.v); }
-  { Prop p; if (exif.get(37386, true, L"System.Photo.FocalLength", p)) c.focal = numberOf(p.v); }
-  { Prop p; if (exif.get(34855, true, L"System.Photo.ISOSpeed", p)) c.iso = (int)numberOf(p.v); }
-  {
-    Prop p;
-    if (exif.get(36867, true, L"System.Photo.DateTaken", p)) {
-      if (p.v.vt == VT_FILETIME) {
-        SYSTEMTIME st;
-        if (FileTimeToSystemTime(&p.v.filetime, &st)) {
-          wchar_t buf[32];
-          swprintf_s(buf, L"%04d:%02d:%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour,
-                     st.wMinute, st.wSecond);
-          c.taken = buf;
-        }
-      } else {
-        c.taken = textOf(p.v);
-      }
-    }
-  }
+  c.make = exif.text(kTagMake, false, L"System.Photo.CameraManufacturer");
+  c.model = exif.text(kTagModel, false, L"System.Photo.CameraModel");
+  c.lens = exif.text(kTagLens, true, L"System.Photo.LensModel");
+  c.aperture = exif.number(kTagFNumber, true, L"System.Photo.FNumber");
+  c.exposure = exif.number(kTagExposure, true, L"System.Photo.ExposureTime");
+  c.focal = exif.number(kTagFocal, true, L"System.Photo.FocalLength");
+  c.iso = (int)exif.number(kTagIso, true, L"System.Photo.ISOSpeed");
+  Prop taken;
+  if (exif.get(kTagTaken, true, L"System.Photo.DateTaken", taken)) c.taken = takenOf(taken.v);
 }
 
-// Into premultiplied BGRA, in sRGB when the photo carries another color profile (as WebView2
-// showed it: Adobe RGB or Display P3 photos would look dull or garish otherwise).
-ComPtr<IWICBitmapSource> toDisplay(IWICBitmapFrameDecode* frame, IWICBitmapSource* source,
-                                   const GUID& format = GUID_WICPixelFormat32bppPBGRA) {
-  IWICImagingFactory* f = wic();
+}  // namespace
+
+// (As WebView2 showed it: Adobe RGB or Display P3 photos would look dull or garish otherwise.)
+ComPtr<IWICBitmapSource> toDisplay(IWICBitmapFrameDecode* frame, IWICBitmapSource* source, const GUID& format) {
+  IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapSource> current = source;
   UINT count = 0;
   if (frame && SUCCEEDED(frame->GetColorContexts(0, nullptr, &count)) && count > 0) {
@@ -199,6 +259,8 @@ ComPtr<IWICBitmapSource> toDisplay(IWICBitmapFrameDecode* frame, IWICBitmapSourc
   return conv;
 }
 
+namespace {
+
 // The picture turned as its EXIF orientation asks.
 ComPtr<IWICBitmapSource> upright(ComPtr<IWICBitmapSource> source, int orientation) {
   static const WICBitmapTransformOptions turns[9] = {
@@ -212,8 +274,8 @@ ComPtr<IWICBitmapSource> upright(ComPtr<IWICBitmapSource> source, int orientatio
   // The flip-rotator wants its whole source at hand.
   ComPtr<IWICBitmap> held;
   ComPtr<IWICBitmapFlipRotator> turn;
-  if (FAILED(wic()->CreateBitmapFromSource(source.Get(), WICBitmapCacheOnLoad, &held)) ||
-      FAILED(wic()->CreateBitmapFlipRotator(&turn)) || FAILED(turn->Initialize(held.Get(), turns[orientation])))
+  if (FAILED(wicFactory()->CreateBitmapFromSource(source.Get(), WICBitmapCacheOnLoad, &held)) ||
+      FAILED(wicFactory()->CreateBitmapFlipRotator(&turn)) || FAILED(turn->Initialize(held.Get(), turns[orientation])))
     return source;
   return turn;
 }
@@ -234,75 +296,38 @@ bool copyPixels(IWICBitmapSource* src, UINT w, UINT h, std::vector<uint8_t>& out
   return true;
 }
 
-UINT metaU(IWICMetadataQueryReader* r, const wchar_t* name, UINT fallback) {
-  Prop p;
-  return query(r, name, p) ? (UINT)numberOf(p.v) : fallback;
+// The photo's pixels as frames[0]; none when they could not be copied.
+bool keepPixels(Decoded& d, IWICBitmapSource* display, UINT w, UINT h, UINT band = 0,
+                const std::function<bool()>& stale = nullptr) {
+  d.frames.emplace_back();
+  if (copyPixels(display, w, h, d.frames[0], band, stale)) return true;
+  d.frames.clear();
+  return false;
 }
 
-// A GIF's frames composed on its logical screen, with each frame's disposal.
-bool composeGif(IWICBitmapDecoder* decoder, UINT count, Decoded& d) {
-  ComPtr<IWICMetadataQueryReader> top;
-  decoder->GetMetadataQueryReader(&top);
-  ComPtr<IWICBitmapFrameDecode> first;
-  decoder->GetFrame(0, &first);
-  UINT fw = 0, fh = 0;
-  first->GetSize(&fw, &fh);
-  const UINT W = std::max<UINT>(1, metaU(top.Get(), L"/logscrdesc/Width", fw));
-  const UINT H = std::max<UINT>(1, metaU(top.Get(), L"/logscrdesc/Height", fh));
-  const size_t frameBytes = size_t(W) * H * 4;
-  std::vector<uint8_t> canvas(frameBytes, 0), saved;
-  UINT prevDisposal = 0, pl = 0, pt = 0, pw = 0, ph = 0;
-  for (UINT i = 0; i < count; i++) {
-    if (uint64_t(frameBytes) * (i + 1) > kAnimationLimit) break;
-    ComPtr<IWICBitmapFrameDecode> frame;
-    if (FAILED(decoder->GetFrame(i, &frame))) break;
-    ComPtr<IWICMetadataQueryReader> r;
-    frame->GetMetadataQueryReader(&r);
-    const UINT left = metaU(r.Get(), L"/imgdesc/Left", 0), topY = metaU(r.Get(), L"/imgdesc/Top", 0);
-    UINT w = 0, h = 0;
-    frame->GetSize(&w, &h);
-    const UINT delay = metaU(r.Get(), L"/grctlext/Delay", 0);
-    const UINT disposal = metaU(r.Get(), L"/grctlext/Disposal", 0);
-    // The previous frame's disposal, before this one is drawn.
-    if (i > 0 && prevDisposal == 2) {
-      const UINT x0 = std::min(W, pl), x1 = std::min(W, pl + pw);
-      for (UINT y = pt; y < std::min(H, pt + ph) && x1 > x0; y++)
-        memset(&canvas[(size_t(y) * W + x0) * 4], 0, size_t(x1 - x0) * 4);
-    } else if (i > 0 && prevDisposal == 3 && !saved.empty()) {
-      canvas = saved;
-    }
-    if (disposal == 3) saved = canvas;
-    ComPtr<IWICFormatConverter> conv;
-    wic()->CreateFormatConverter(&conv);
-    if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-                                nullptr, 0, WICBitmapPaletteTypeCustom)))
-      break;
-    std::vector<uint8_t> px;
-    if (!copyPixels(conv.Get(), w, h, px)) break;
-    for (UINT y = 0; y < h && topY + y < H; y++) {
-      for (UINT x = 0; x < w && left + x < W; x++) {
-        const uint8_t* s = &px[(size_t(y) * w + x) * 4];
-        uint8_t* t = &canvas[(size_t(topY + y) * W + left + x) * 4];
-        const unsigned a = s[3];
-        if (a == 255) {
-          memcpy(t, s, 4);
-        } else if (a) {
-          for (int k = 0; k < 4; k++) t[k] = uint8_t(s[k] + t[k] * (255 - a) / 255);
-        }
-      }
-    }
-    d.frames.push_back(canvas);
-    // Like browsers: a delay of 10 ms or less plays at 100 ms.
-    d.delays.push_back(delay <= 1 ? 100 : int(delay) * 10);
-    prevDisposal = disposal;
-    pl = left;
-    pt = topY;
-    pw = w;
-    ph = h;
+// An animation's frames, composed ahead. One whose frames would take more than kAnimationLimit comes as
+// its first one, and the rest are composed as it plays (reel.h).
+bool composeAll(Animation& moving, const std::function<bool()>& stale, Decoded& d) {
+  d.width = moving.width();
+  d.height = moving.height();
+  d.laps = moving.laps();
+  d.streamed = uint64_t(d.width) * d.height * 4 * moving.count() > kAnimationLimit;
+  const size_t count = d.streamed ? 1 : moving.count();
+  while (d.frames.size() < count && !stale() && moving.next()) {
+    d.frames.push_back(moving.canvas());
+    d.delays.push_back(moving.delay());
   }
-  if (d.frames.empty()) return false;
-  d.width = W;
-  d.height = H;
+  return !stale() && !d.frames.empty();
+}
+
+// An animation's first frame on its canvas: it shows still until the rest comes.
+bool composeFirst(Animation& moving, Decoded& d) {
+  const UINT W = moving.width(), H = moving.height();
+  if (uint64_t(W) * H * 4 > kStillFrameLimit || !moving.next()) return false;
+  d.frames.push_back(moving.canvas());
+  d.delays.push_back(0);
+  d.width = d.fullWidth = W;
+  d.height = d.fullHeight = H;
   return true;
 }
 
@@ -310,7 +335,7 @@ bool readSvg(const std::wstring& path, Decoded& d) {
   std::ifstream in(longPath(path), std::ios::binary);
   if (!in) return false;
   std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
-  if (text.size() > (64u << 20)) return false;
+  if (text.size() > kSvgFileLimit) return false;
   const size_t open = text.find("<svg");
   if (open == std::string::npos) return false;
   const std::string tag = text.substr(open, text.find('>', open) - open);
@@ -353,8 +378,10 @@ bool readSvg(const std::wstring& path, Decoded& d) {
     w = 300;
     h = 150;
   }
+  PlainSvg plain = plainSvg(std::move(text), vw > 0 ? vw : w, vh > 0 ? vh : h);
   d.svg = true;
-  d.svgText = std::move(text);
+  d.svgText = std::move(plain.text);
+  d.svgExact = plain.exact;
   d.svgWidth = w;
   d.svgHeight = h;
   d.width = (UINT)std::lround(w);
@@ -379,8 +406,8 @@ bool drawSvg(Decoded& d, UINT side) {
   const auto props = D2D1::RenderTargetProperties(
       D2D1_RENDER_TARGET_TYPE_SOFTWARE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED),
       96, 96);
-  if (!wic() || FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
-      FAILED(wic()->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)) ||
+  if (!wicFactory() || FAILED(D2D1CreateFactory(D2D1_FACTORY_TYPE_SINGLE_THREADED, factory.GetAddressOf())) ||
+      FAILED(wicFactory()->CreateBitmap(w, h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)) ||
       FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)) || FAILED(target.As(&dc)))
     return false;
   ComPtr<IStream> stream;
@@ -422,10 +449,15 @@ bool isVideo(const std::wstring& ext) {
   return false;
 }
 
+std::vector<std::wstring> mediaExtensions() {
+  std::vector<std::wstring> all(std::begin(kExtensions), std::end(kExtensions));
+  all.insert(all.end(), std::begin(kVideoExtensions), std::end(kVideoExtensions));
+  return all;
+}
+
 std::wstring mediaPattern() {
   std::wstring s;
-  for (auto e : kExtensions) s += std::wstring(s.empty() ? L"*." : L";*.") + e;
-  for (auto e : kVideoExtensions) s += std::wstring(L";*.") + e;
+  for (auto& e : mediaExtensions()) s += (s.empty() ? L"*." : L";*.") + e;
   return s;
 }
 
@@ -443,7 +475,8 @@ std::wstring folderOf(const std::wstring& path) {
 
 std::wstring nameOf(const std::wstring& path) {
   const size_t slash = path.find_last_of(L"\\/");
-  return slash == std::wstring::npos ? path : path.substr(slash + 1);
+  if (slash == std::wstring::npos) return path;
+  return slash + 1 == path.size() ? plainPath(path) : path.substr(slash + 1);
 }
 
 std::wstring plainPath(const std::wstring& path) {
@@ -467,6 +500,15 @@ bool sameOnDisk(const std::wstring& a, const std::wstring& b) {
          x.nFileIndexLow == y.nFileIndexLow;
 }
 
+std::wstring driveOf(const std::wstring& path) {
+  const std::wstring p = lower(plainPath(path));
+  if (p.size() >= 3 && p[1] == L':' && p[2] == L'\\') return p.substr(0, 3);
+  if (p.rfind(L"\\\\", 0) != 0) return L"";
+  const size_t server = p.find(L'\\', 2);
+  if (server == std::wstring::npos) return L"";
+  return p.substr(0, p.find(L'\\', server + 1)) + L"\\";
+}
+
 bool statFile(const std::wstring& path, Entry& out) {
   WIN32_FILE_ATTRIBUTE_DATA a;
   if (!GetFileAttributesExW(longPath(path).c_str(), GetFileExInfoStandard, &a)) return false;
@@ -476,43 +518,64 @@ bool statFile(const std::wstring& path, Entry& out) {
   out.ext = extensionOf(path);
   out.size = (uint64_t(a.nFileSizeHigh) << 32) | a.nFileSizeLow;
   out.modified = unixTime(a.ftLastWriteTime);
+  out.attributes = a.dwFileAttributes;
   return true;
 }
 
-std::vector<Entry> listFolder(const std::wstring& folder, bool& ok) {
-  std::vector<Entry> files;
+namespace {
+
+void readSizeAndDate(const WIN32_FIND_DATAW& found, Entry& file) {
+  file.size = (uint64_t(found.nFileSizeHigh) << 32) | found.nFileSizeLow;
+  file.modified = unixTime(found.ftLastWriteTime);
+}
+
+// The file's as listFolder gives it, to compare with: asked any other way, a file being written, or on a
+// network drive, may answer something else.
+FileStamp listedStamp(const std::wstring& path) {
   WIN32_FIND_DATAW fd;
-  HANDLE h = FindFirstFileExW(longPath(folder + L"\\*").c_str(), FindExInfoBasic, &fd,
+  Entry file;
+  HANDLE h = FindFirstFileExW(longPath(path).c_str(), FindExInfoBasic, &fd, FindExSearchNameMatch, nullptr, 0);
+  if (h == INVALID_HANDLE_VALUE) return {};
+  FindClose(h);
+  readSizeAndDate(fd, file);
+  return stampOf(file);
+}
+
+}  // namespace
+
+std::vector<Entry> listFolder(const std::wstring& folder, bool& ok, const std::function<bool()>& stop) {
+  std::vector<Entry> files;
+  // (A whole drive's path already ends in its slash.)
+  const std::wstring inside = !folder.empty() && folder.back() == L'\\' ? folder : folder + L"\\";
+  WIN32_FIND_DATAW fd;
+  HANDLE h = FindFirstFileExW(longPath(inside + L"*").c_str(), FindExInfoBasic, &fd,
                               FindExSearchNameMatch, nullptr, FIND_FIRST_EX_LARGE_FETCH);
   ok = h != INVALID_HANDLE_VALUE;
   if (!ok) return files;
   do {
+    if (stop && stop()) {
+      ok = false;
+      break;
+    }
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
     Entry e;
     e.name = fd.cFileName;
     e.ext = extensionOf(e.name);
     if (!isImage(e.ext) && !isVideo(e.ext)) continue;
-    e.path = folder + L"\\" + e.name;
-    e.size = (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-    e.modified = unixTime(fd.ftLastWriteTime);
+    e.path = inside + e.name;
+    readSizeAndDate(fd, e);
+    e.attributes = fd.dwFileAttributes;
     files.push_back(std::move(e));
   } while (FindNextFileW(h, &fd));
   FindClose(h);
   return files;
 }
 
-ComPtr<IWICBitmapSource> reduced(IWICImagingFactory* f, const ComPtr<IWICBitmapFrameDecode>& frame, UINT w, UINT h,
-                                 UINT tw, UINT th);
-
 bool readBands(const std::wstring& path, UINT band, const std::function<uint8_t*(UINT y, UINT rows)>& where,
                const std::function<void(UINT y, UINT rows)>& done) {
-  IWICImagingFactory* f = wic();
   ComPtr<IWICBitmapDecoder> decoder;
   ComPtr<IWICBitmapFrameDecode> frame;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
-      FAILED(decoder->GetFrame(0, &frame)))
-    return false;
+  if (FAILED(openDecoder(path, decoder)) || FAILED(decoder->GetFrame(0, &frame))) return false;
   UINT w = 0, h = 0;
   frame->GetSize(&w, &h);
   ComPtr<IWICBitmapSource> display = toDisplay(frame.Get(), frame.Get());
@@ -526,31 +589,46 @@ bool readBands(const std::wstring& path, UINT band, const std::function<uint8_t*
   return true;
 }
 
+namespace {
+
+// What to say of a photo WIC could not open.
+std::wstring openError(HRESULT hr, const std::wstring& ext) {
+  if (hr == WINCODEC_ERR_COMPONENTNOTFOUND && (ext == L"avif" || ext == L"webp"))
+    return ext == L"avif" ? say::noAvif()
+                          : say::noWebp();
+  if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) || hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND))
+    return say::pictureGone();
+  return say::brokenPicture();
+}
+
+// The whole photo made `sw` × `sh` (smaller): a JPEG is first read smaller by its decoder, much
+// faster; anything else is read whole, a few rows at a time. Null when it cannot.
+ComPtr<IWICBitmapSource> shrunk(IWICImagingFactory* f, const ComPtr<IWICBitmapFrameDecode>& frame, UINT w, UINT h,
+                                UINT sw, UINT sh) {
+  ComPtr<IWICBitmapSource> from = frame;
+  if (auto lesser = reduced(f, frame, w, h, sw, sh)) from = lesser;
+  ComPtr<IWICBitmapScaler> scaler;
+  f->CreateBitmapScaler(&scaler);
+  if (FAILED(scaler->Initialize(from.Get(), sw, sh, WICBitmapInterpolationModeFant))) return nullptr;
+  return scaler;
+}
+
+}  // namespace
+
 Decoded* decode(const std::wstring& path, UINT maxSide, const std::function<bool()>& stale) {
   auto* d = new Decoded;
   d->path = path;
-  d->error = kBroken;
+  d->error = say::brokenPicture();
   const std::wstring ext = extensionOf(path);
   if (ext == L"svg") {
     d->ok = readSvg(path, *d);
     return d;
   }
-  IWICImagingFactory* f = wic();
+  IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
-  HRESULT hr = f ? f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                WICDecodeMetadataCacheOnDemand, &decoder)
-                 : E_FAIL;
+  const HRESULT hr = openDecoder(path, decoder);
   if (FAILED(hr)) {
-    if (hr == WINCODEC_ERR_COMPONENTNOTFOUND && (ext == L"avif" || ext == L"webp")) {
-      d->error = ext == L"avif"
-                     ? L"Windows no puede abrir imágenes AVIF: falta la «Extensión de video AV1» "
-                       L"de Microsoft Store."
-                     : L"Windows no puede abrir imágenes WebP: falta la «Extensión de imagen "
-                       L"WebP» de Microsoft Store.";
-    } else if (hr == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND) ||
-               hr == HRESULT_FROM_WIN32(ERROR_PATH_NOT_FOUND)) {
-      d->error = L"La imagen ya no está en su carpeta.";
-    }
+    d->error = openError(hr, ext);
     return d;
   }
   GUID container{};
@@ -564,48 +642,33 @@ Decoded* decode(const std::wstring& path, UINT maxSide, const std::function<bool
   frame->GetSize(&w, &h);
   if (!w || !h) return d;
   const bool large = uint64_t(w) * h * 4 > kDecodeLimit;
-  const bool moving = container == GUID_ContainerFormatGif && count > 1;
-  if (large && moving) {
-    d->error = L"La imagen es demasiado grande para mostrarla.";
-    return d;
-  }
   readCamera(frame.Get(), container, *d);
-
-  if (moving) {
-    d->orientation = 1;
-    d->ok = composeGif(decoder.Get(), count, *d);
+  if (const auto moving = Animation::open(path, decoder.Get())) {
+    if (uint64_t(moving->width()) * moving->height() * 4 > kDecodeLimit) d->error = say::tooLargeToShow();
+    else d->ok = composeAll(*moving, stale, *d);
     return d;
   }
 
   ComPtr<IWICBitmapSource> source = frame;
   if (large || w > maxSide || h > maxSide) {
     // Past what memory or the graphics card take in one piece: a small copy of the whole of it,
-    // which the viewer covers with the pieces in view (giant.h). A JPEG is first read smaller by
-    // its decoder, much faster; anything else is read whole, a few rows at a time.
+    // which the viewer covers with the pieces in view (giant.h).
     d->giant = true;
     d->fullWidth = w;
     d->fullHeight = h;
     const double k = std::min(1.0, double(std::min(kOverview, maxSide)) / std::max(w, h));
-    const UINT sw = std::max<UINT>(1, UINT(std::lround(w * k))), sh = std::max<UINT>(1, UINT(std::lround(h * k)));
-    ComPtr<IWICBitmapSource> from = frame;
-    if (auto lesser = reduced(f, frame, w, h, sw, sh)) from = lesser;
-    ComPtr<IWICBitmapScaler> scaler;
-    f->CreateBitmapScaler(&scaler);
-    if (FAILED(scaler->Initialize(from.Get(), sw, sh, WICBitmapInterpolationModeFant))) return d;
-    source = scaler;
+    const UINT sw = scaledSide(w, k), sh = scaledSide(h, k);
+    source = shrunk(f, frame, w, h, sw, sh);
+    if (!source) return d;
     w = sw;
     h = sh;
   }
   ComPtr<IWICBitmapSource> display = toDisplay(frame.Get(), source.Get());
   if (!display) return d;
-  d->frames.emplace_back();
   // A JPEG comes a band at a time, so one nobody waits for any more can stop on the way.
   d->opaque = container == GUID_ContainerFormatJpeg;
   const bool bands = d->opaque && source == frame;
-  if (!copyPixels(display.Get(), w, h, d->frames[0], bands ? 256 : h, stale)) {
-    d->frames.clear();
-    return d;
-  }
+  if (!keepPixels(*d, display.Get(), w, h, bands ? kBandRows : h, stale)) return d;
   d->delays.push_back(0);
   d->width = w;
   d->height = h;
@@ -648,7 +711,7 @@ ComPtr<IWICBitmapSource> reduced(IWICImagingFactory* f, const ComPtr<IWICBitmapF
   return nullptr;
 }
 
-Decoded* decodePreview(const std::wstring& path, UINT side, UINT maxSide) {
+Decoded* decodePreview(const std::wstring& path, UINT side) {
   auto* d = new Decoded;
   d->path = path;
   d->preview = true;
@@ -657,11 +720,9 @@ Decoded* decodePreview(const std::wstring& path, UINT side, UINT maxSide) {
     d->ok = readSvg(path, *d);
     return d;
   }
-  IWICImagingFactory* f = wic();
+  IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)))
-    return d;
+  if (FAILED(openDecoder(path, decoder))) return d;
   ComPtr<IWICBitmapFrameDecode> frame;
   if (FAILED(decoder->GetFrame(0, &frame))) return d;
   UINT w = 0, h = 0;
@@ -669,52 +730,27 @@ Decoded* decodePreview(const std::wstring& path, UINT side, UINT maxSide) {
   if (!w || !h) return d;
   GUID container{};
   decoder->GetContainerFormat(&container);
-  if (container == GUID_ContainerFormatGif) {
-    if (uint64_t(w) * h * 4 > kDecodeLimit) return d;
-    // A GIF's first frame on its canvas, as composeGif begins: it shows still until the rest comes.
-    ComPtr<IWICMetadataQueryReader> top, own;
-    decoder->GetMetadataQueryReader(&top);
-    frame->GetMetadataQueryReader(&own);
-    const UINT W = std::max<UINT>(1, metaU(top.Get(), L"/logscrdesc/Width", w));
-    const UINT H = std::max<UINT>(1, metaU(top.Get(), L"/logscrdesc/Height", h));
-    const UINT left = metaU(own.Get(), L"/imgdesc/Left", 0), topY = metaU(own.Get(), L"/imgdesc/Top", 0);
-    ComPtr<IWICFormatConverter> conv;
-    std::vector<uint8_t> px;
-    if (uint64_t(W) * H * 4 > (32u << 20) || FAILED(f->CreateFormatConverter(&conv)) ||
-        FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone, nullptr, 0,
-                                WICBitmapPaletteTypeCustom)) ||
-        !copyPixels(conv.Get(), w, h, px))
-      return d;
-    d->frames.emplace_back(size_t(W) * H * 4, uint8_t(0));
-    for (UINT y = 0; y < h && topY + y < H; y++) {
-      const UINT run = left < W ? std::min(w, W - left) : 0;
-      if (run) memcpy(&d->frames[0][(size_t(topY + y) * W + left) * 4], &px[size_t(y) * w * 4], size_t(run) * 4);
-    }
-    d->delays.push_back(0);
-    d->width = d->fullWidth = W;
-    d->height = d->fullHeight = H;
-    d->ok = true;
+  readCamera(frame.Get(), container, *d);
+  if (const auto moving = Animation::open(path, decoder.Get())) {
+    d->ok = composeFirst(*moving, *d);
     return d;
   }
-  readCamera(frame.Get(), container, *d);
   // What the whole photo will measure (a giant one too: decode lays its small copy out at full size).
-  (void)maxSide;
   d->fullWidth = w;
   d->fullHeight = h;
   ComPtr<IWICBitmapSource> source = frame;
   UINT sw = w, sh = h;
   const double k = std::min(1.0, double(side) / std::max(w, h));
   if (k < 0.5)
-    if (auto lesser = reduced(f, frame, w, h, std::max<UINT>(1, UINT(std::lround(w * k))),
-                             std::max<UINT>(1, UINT(std::lround(h * k))))) {
+    if (auto lesser = reduced(f, frame, w, h, scaledSide(w, k), scaledSide(h, k))) {
       source = lesser;
       source->GetSize(&sw, &sh);
     }
   if (source == frame && k < 0.75) {
     // No JPEG to read smaller: read whole and made smaller, a little over the size asked for.
     const double k2 = std::min(1.0, side * 4 / 3. / std::max(w, h));
-    sw = std::max<UINT>(1, UINT(std::lround(w * k2)));
-    sh = std::max<UINT>(1, UINT(std::lround(h * k2)));
+    sw = scaledSide(w, k2);
+    sh = scaledSide(h, k2);
     ComPtr<IWICBitmapScaler> scaler;
     f->CreateBitmapScaler(&scaler);
     if (FAILED(scaler->Initialize(frame.Get(), sw, sh, WICBitmapInterpolationModeFant))) return d;
@@ -722,11 +758,7 @@ Decoded* decodePreview(const std::wstring& path, UINT side, UINT maxSide) {
   }
   ComPtr<IWICBitmapSource> display = toDisplay(frame.Get(), source.Get());
   if (!display) return d;
-  d->frames.emplace_back();
-  if (!copyPixels(display.Get(), sw, sh, d->frames[0])) {
-    d->frames.clear();
-    return d;
-  }
+  if (!keepPixels(*d, display.Get(), sw, sh)) return d;
   d->opaque = container == GUID_ContainerFormatJpeg;
   d->delays.push_back(0);
   d->width = sw;
@@ -742,23 +774,22 @@ Decoded* decodeRough(const std::wstring& path) {
   auto* d = new Decoded;
   d->path = path;
   if (extensionOf(path) == L"svg") return d;
-  IWICImagingFactory* f = wic();
+  IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
   ComPtr<IWICBitmapFrameDecode> frame;
   ComPtr<IWICBitmapSource> inner;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
-      FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetThumbnail(&inner)) || !inner)
+  if (FAILED(openDecoder(path, decoder)) || FAILED(decoder->GetFrame(0, &frame)) ||
+      FAILED(frame->GetThumbnail(&inner)) || !inner)
     return d;
   UINT w = 0, h = 0, sw = 0, sh = 0;
   frame->GetSize(&w, &h);
   inner->GetSize(&sw, &sh);
-  if (!w || !h || std::min(sw, sh) < 80) return d;
+  if (!w || !h || std::min(sw, sh) < kRoughMinSide) return d;
   // The photo's own shape, from the middle of the small picture.
   const double shape = double(w) / h;
   UINT cw = sw, ch = sh;
-  if (double(sw) / sh > shape * 1.02) cw = std::max<UINT>(1, UINT(std::lround(sh * shape)));
-  else if (double(sw) / sh < shape / 1.02) ch = std::max<UINT>(1, UINT(std::lround(sw / shape)));
+  if (double(sw) / sh > shape * kShapeTolerance) cw = std::max<UINT>(1, UINT(std::lround(sh * shape)));
+  else if (double(sw) / sh < shape / kShapeTolerance) ch = std::max<UINT>(1, UINT(std::lround(sw / shape)));
   ComPtr<IWICBitmapSource> source = inner;
   if (cw != sw || ch != sh) {
     ComPtr<IWICBitmapClipper> clipper;
@@ -773,11 +804,7 @@ Decoded* decodeRough(const std::wstring& path) {
   source->GetSize(&ow, &oh);
   ComPtr<IWICBitmapSource> display = toDisplay(nullptr, source.Get());
   if (!display) return d;
-  d->frames.emplace_back();
-  if (!copyPixels(display.Get(), ow, oh, d->frames[0])) {
-    d->frames.clear();
-    return d;
-  }
+  if (!keepPixels(*d, display.Get(), ow, oh)) return d;
   d->width = ow;
   d->height = oh;
   d->orientation = 1;
@@ -792,11 +819,9 @@ Decoded* decodeThumb(const std::wstring& path, UINT side) {
     d->ok = readSvg(path, *d) && drawSvg(*d, side);
     return d;
   }
-  IWICImagingFactory* f = wic();
+  IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)))
-    return d;
+  if (FAILED(openDecoder(path, decoder))) return d;
   ComPtr<IWICBitmapFrameDecode> frame;
   if (FAILED(decoder->GetFrame(0, &frame))) return d;
   UINT w = 0, h = 0;
@@ -807,12 +832,27 @@ Decoded* decodeThumb(const std::wstring& path, UINT side) {
   readCamera(frame.Get(), container, *d);
   // The shorter side at `side` (never enlarged).
   const double k = std::min(1.0, double(side) / std::min(w, h));
-  const UINT tw = std::max<UINT>(1, UINT(std::lround(w * k))), th = std::max<UINT>(1, UINT(std::lround(h * k)));
+  UINT tw = scaledSide(w, k), th = scaledSide(h, k);
   ComPtr<IWICBitmapSource> source = frame;
   if (k < 0.5)
     if (auto lesser = reduced(f, frame, w, h, tw, th)) source = lesser;
   UINT sw = 0, sh = 0;
   source->GetSize(&sw, &sh);
+  // The middle of one longer than its card, as it is stored.
+  const bool sideways = d->orientation >= 5;
+  const double widest = sideways ? 1 / kTallestCard : kWidestCard, tallest = sideways ? 1 / kWidestCard : kTallestCard;
+  const UINT cw = std::min(sw, UINT(std::ceil(sh * widest))), ch = std::min(sh, UINT(std::ceil(sw / tallest)));
+  if (cw < sw || ch < sh) {
+    const WICRect middle{INT((sw - cw) / 2), INT((sh - ch) / 2), INT(cw), INT(ch)};
+    ComPtr<IWICBitmapClipper> strip;
+    f->CreateBitmapClipper(&strip);
+    if (FAILED(strip->Initialize(source.Get(), &middle))) return d;
+    source = strip;
+    tw = scaledSide(cw, double(tw) / sw);
+    th = scaledSide(ch, double(th) / sh);
+    sw = cw;
+    sh = ch;
+  }
   if (sw != tw || sh != th) {
     ComPtr<IWICBitmapScaler> scaler;
     f->CreateBitmapScaler(&scaler);
@@ -825,11 +865,7 @@ Decoded* decodeThumb(const std::wstring& path, UINT side) {
   source->GetSize(&ow, &oh);
   ComPtr<IWICBitmapSource> display = toDisplay(frame.Get(), source.Get());
   if (!display) return d;
-  d->frames.emplace_back();
-  if (!copyPixels(display.Get(), ow, oh, d->frames[0])) {
-    d->frames.clear();
-    return d;
-  }
+  if (!keepPixels(*d, display.Get(), ow, oh)) return d;
   d->width = ow;
   d->height = oh;
   d->orientation = 1;
@@ -838,45 +874,87 @@ Decoded* decodeThumb(const std::wstring& path, UINT side) {
 }
 
 std::wstring decodeUpright(const std::wstring& path, Upright& out) {
-  IWICImagingFactory* f = wic();
   ComPtr<IWICBitmapDecoder> decoder;
   ComPtr<IWICBitmapFrameDecode> frame;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
-      FAILED(decoder->GetFrame(0, &frame)))
-    return kBroken;
+  if (FAILED(openDecoder(path, decoder)) || FAILED(decoder->GetFrame(0, &frame))) return say::brokenPicture();
   UINT w = 0, h = 0;
   frame->GetSize(&w, &h);
-  if (!w || !h) return kBroken;
-  if (uint64_t(w) * h * 4 > kDecodeLimit) return L"La imagen es demasiado grande para mostrarla.";
+  if (!w || !h) return say::brokenPicture();
+  if (uint64_t(w) * h * 4 > kDecodeLimit) return say::tooLargeToShow();
   GUID container{};
   decoder->GetContainerFormat(&container);
   ComPtr<IWICBitmapSource> display = toDisplay(frame.Get(), frame.Get(), GUID_WICPixelFormat32bppBGRA);
-  if (!display) return kBroken;
+  if (!display) return say::brokenPicture();
   const int orientation = exifOrientation(frame.Get(), container);
   const ComPtr<IWICBitmapSource> turned = upright(display, orientation);
-  if (orientation > 1 && turned == display) return kBroken;  // never saved lying on its side
+  if (orientation > 1 && turned == display) return say::brokenPicture();  // never saved lying on its side
   display = turned;
   display->GetSize(&out.w, &out.h);
-  return copyPixels(display.Get(), out.w, out.h, out.bgra) ? L"" : kBroken;
+  if (!copyPixels(display.Get(), out.w, out.h, out.bgra)) return say::brokenPicture();
+  out.alpha = false;
+  for (size_t i = 3; i < out.bgra.size() && !out.alpha; i += 4) out.alpha = out.bgra[i] != 255;
+  return L"";
+}
+
+void layOnWhite(std::vector<uint8_t>& bgra) {
+  for (size_t i = 0; i + 3 < bgra.size(); i += 4) {
+    const int a = bgra[i + 3];
+    for (size_t c = 0; c < 3; c++) bgra[i + c] = uint8_t((bgra[i + c] * a + 255 * (255 - a) + 127) / 255);
+    bgra[i + 3] = 255;
+  }
 }
 
 bool shrink(const Upright& photo, UINT w, UINT h, Upright& out) {
-  IWICImagingFactory* f = wic();
+  IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmap> bitmap;
   ComPtr<IWICBitmapScaler> scaler;
   if (!f || FAILED(f->CreateBitmapFromMemory(photo.w, photo.h, GUID_WICPixelFormat32bppBGRA, photo.w * 4,
                                              UINT(photo.bgra.size()), const_cast<uint8_t*>(photo.bgra.data()),
                                              &bitmap)) ||
-      FAILED(f->CreateBitmapScaler(&scaler)) ||
-      FAILED(scaler->Initialize(bitmap.Get(), w, h, WICBitmapInterpolationModeFant)))
+      FAILED(f->CreateBitmapScaler(&scaler)))
+    return false;
+  // Transparency is made smaller premultiplied, so what does not show keeps its color to itself.
+  ComPtr<IWICBitmapSource> from = bitmap, smaller = scaler;
+  if ((photo.alpha && FAILED(WICConvertBitmapSource(GUID_WICPixelFormat32bppPBGRA, bitmap.Get(), &from))) ||
+      FAILED(scaler->Initialize(from.Get(), w, h, WICBitmapInterpolationModeFant)) ||
+      (photo.alpha && FAILED(WICConvertBitmapSource(GUID_WICPixelFormat32bppBGRA, scaler.Get(), &smaller))))
     return false;
   out.w = w;
   out.h = h;
-  return copyPixels(scaler.Get(), w, h, out.bgra);
+  out.alpha = photo.alpha;
+  return copyPixels(smaller.Get(), w, h, out.bgra);
 }
 
-Loader::Loader() : card_(std::make_unique<PhotoCard>()) {}
+namespace {
+std::atomic<int> gLoading{0};  // the loaders' threads that have not ended
+std::mutex gReadersLock;
+std::vector<HANDLE> gReaders;  // the same, once they run
+// How long waitAll lets them end by themselves, and between looks at them, in milliseconds.
+constexpr DWORD kLoadingPatience = 200, kLoadingNap = 10;
+
+// The thread it is made on is one of gReaders while it lives.
+class Reader {
+ public:
+  Reader() : thread_(OpenThread(THREAD_TERMINATE, FALSE, GetCurrentThreadId())) {  // (what cancelling asks for)
+    std::lock_guard lock(gReadersLock);
+    if (thread_) gReaders.push_back(thread_);
+  }
+  ~Reader() {
+    {
+      std::lock_guard lock(gReadersLock);
+      std::erase(gReaders, thread_);
+    }
+    if (thread_) CloseHandle(thread_);
+  }
+  Reader(const Reader&) = delete;
+  Reader& operator=(const Reader&) = delete;
+
+ private:
+  const HANDLE thread_;
+};
+}  // namespace
+
+Loader::Loader() : card_(std::make_shared<PhotoCard>()) {}
 Loader::~Loader() = default;
 
 void Loader::start(HWND hwnd, UINT maxSide, LUID adapter, UINT previewSide) {
@@ -884,11 +962,20 @@ void Loader::start(HWND hwnd, UINT maxSide, LUID adapter, UINT previewSide) {
   maxSide_ = maxSide;
   previewSide_ = previewSide;
   card_->start(adapter);
-  threads_.emplace_back([this] { run(true); });
-  threads_.emplace_back([this] {
-    card_->warm();
-    run(false);
-  });
+  const auto work = [this](bool first) {
+    gLoading++;
+    std::thread([self = shared_from_this(), first]() mutable {
+      {
+        const Reader reader;
+        if (!first) self->card_->warm();
+        self->run(first);
+        self.reset();  // (the last one out lets go of the card)
+      }
+      gLoading--;
+    }).detach();
+  };
+  work(true);
+  work(false);
 }
 
 void Loader::stop() {
@@ -899,8 +986,24 @@ void Loader::stop() {
     for (auto& r : reading_) r.stale = true;
   }
   wake_.notify_all();
-  for (auto& t : threads_)
-    if (t.joinable()) t.join();
+}
+
+void Loader::waitAll() {
+  // A network drive that is off keeps a thread waiting some twenty seconds: past a moment, what the
+  // threads wait for is cancelled, or Chrono would wait with them.
+  const ULONGLONG began = GetTickCount64();
+  while (gLoading > 0) {
+    Sleep(kLoadingNap);
+    if (GetTickCount64() - began < kLoadingPatience) continue;
+    std::lock_guard lock(gReadersLock);
+    for (HANDLE reader : gReaders) CancelSynchronousIo(reader);
+  }
+}
+
+// `result` to the window, which takes it from there; false once it is gone.
+bool Loader::post(UINT msg, void* result) {
+  std::lock_guard lock(mutex_);
+  return !quit_ && PostMessageW(hwnd_, msg, 0, reinterpret_cast<LPARAM>(result));
 }
 
 void Loader::want(std::vector<Want> photos) {
@@ -918,6 +1021,7 @@ void Loader::want(std::vector<Want> photos) {
       } else if (!r.stale) {
         r.photo.ticket = same->ticket;
         r.photo.gentle = same->gentle;
+        r.photo.kept = same->kept;
         photos.erase(same);
       }
     }
@@ -933,10 +1037,10 @@ void Loader::renew(const std::wstring& path) {
     if (!r.scan && samePath(r.photo.path, path)) r.stale = true;
 }
 
-void Loader::scan(const std::wstring& folder, uint64_t ticket) {
+void Loader::scan(const std::wstring& path, uint64_t ticket) {
   {
     std::lock_guard lock(mutex_);
-    jobs_.push_back({true, {folder, ticket}});
+    jobs_.push_back({true, {path, ticket}});
   }
   wake_.notify_one();
 }
@@ -962,13 +1066,8 @@ void Loader::run(bool first) {
       job = reading_.insert(reading_.end(), *next);
       jobs_.erase(next);
     }
-    const std::wstring path = job->photo.path;
     if (job->scan) {
-      auto* s = new Scan;
-      s->ticket = job->photo.ticket;
-      s->folder = path;
-      s->files = listFolder(path, s->ok);
-      if (!PostMessageW(hwnd_, WM_APP_SCANNED, 0, reinterpret_cast<LPARAM>(s))) delete s;
+      postScan(*job);
       std::lock_guard lock(mutex_);
       reading_.erase(job);
       continue;
@@ -983,8 +1082,17 @@ void Loader::run(bool first) {
       std::lock_guard lock(mutex_);
       return !job->photo.ticket || job->photo.gentle;
     };
-    std::unique_ptr<Decoded> d(job->photo.preview ? decodePreview(path, previewSide_, maxSide_)
-                                                  : decode(path, maxSide_, stale));
+    const std::wstring path = job->photo.path;
+    const FileStamp stamp = listedStamp(path);  // (before it is read: written meanwhile, it is not the new one's)
+    {
+      std::lock_guard lock(mutex_);
+      if (job->photo.kept == stamp) {
+        reading_.erase(job);
+        continue;
+      }
+    }
+    std::unique_ptr<Decoded> d(job->photo.preview ? decodePreview(path, previewSide_) : decode(path, maxSide_, stale));
+    d->stamp = stamp;
     if (!d->frames.empty() && !d->opaque)
       for (size_t i = 3; i < d->frames[0].size() && !d->alpha; i += 4) d->alpha = d->frames[0][i] != 255;
     if (d->ok && !d->svg && !job->photo.inMemory && !stale()) card_->take(*d, ahead, stale);
@@ -995,14 +1103,33 @@ void Loader::run(bool first) {
       d->ticket = job->photo.ticket;
       reading_.erase(job);
     }
-    if (wanted && PostMessageW(hwnd_, WM_APP_DECODED, 0, reinterpret_cast<LPARAM>(d.get()))) d.release();
+    if (wanted && post(WM_APP_DECODED, d.get())) d.release();
   }
   releaseWic();
   CoUninitialize();
 }
 
-IWICImagingFactory* wicFactory() { return wic(); }
-void releaseWic() { factory.Reset(); }
+void Loader::postScan(const Job& job) {
+  const auto send = [this](const Scan& scan) {
+    auto s = std::make_unique<Scan>(scan);
+    if (post(WM_APP_SCANNED, s.get())) s.release();
+  };
+  Scan scan;
+  scan.ticket = job.photo.ticket;
+  scan.path = job.photo.path;
+  scan.found = statFile(scan.path, scan.file);
+  send(scan);
+  scan.files = listFolder(folderOf(scan.path), scan.ok);
+  scan.listed = true;
+  send(scan);
+}
+
+IWICImagingFactory* wicFactory() {
+  if (!threadWic)
+    CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&threadWic));
+  return threadWic.Get();
+}
+void releaseWic() { threadWic.Reset(); }
 
 int exifOrientation(IWICBitmapFrameDecode* frame, const GUID& container) {
   Decoded d;

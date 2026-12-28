@@ -9,18 +9,23 @@
 #include "image.h"
 #include "media.h"
 #include "player.h"
+#include "reel.h"
 #include "settings.h"
 #include "widgets.h"
 
+#include <map>
 #include <optional>
 
-#include <map>
-
 constexpr wchar_t kViewerClass[] = L"UMA.Chrono2.Viewer";
+
+namespace actions {
+struct WallPart;
+}
 
 // A decoded photo on the graphics card.
 struct Photo {
   std::wstring path;
+  FileStamp stamp;  // the file's as it was read
   bool ok = false;
   std::wstring error;
   UINT pw = 0, ph = 0;  // stored pixels
@@ -34,6 +39,7 @@ struct Photo {
   std::vector<std::vector<Level>> frames;
   std::vector<int> delays;
   int totalDelay = 0;
+  int laps = 0;  // how many times an animation plays (0: for ever)
   int orientation = 1;
   bool alpha = false;  // some pixel is not opaque: its shadow follows its shape
   // A light copy, on show until the whole photo comes: one level of fewer pixels than pw × ph.
@@ -42,9 +48,32 @@ struct Photo {
   // the viewer draws the pieces in view over it (Viewer::drawPieces).
   bool giant = false;
   UINT ow = 0, oh = 0;
+  // A long animation: its first frame, and after it the one on show, which its Reel brings
+  // (Viewer::syncReel).
+  bool streamed = false;
   ComPtr<ID2D1SvgDocument> svg;
   float svgW = 0, svgH = 0;
+  bool svgExact = true;  // false: something in it is not drawn (Decoded::svgExact)
   Camera camera;
+
+  // An animation with all its frames here.
+  bool animated() const { return !streamed && frames.size() > 1 && totalDelay > 0; }
+  // Whether an animation has played all its laps, `ms` into it: it stays on its last frame.
+  bool over(double ms) const { return laps > 0 && ms >= double(laps) * totalDelay; }
+
+  // The frame of an animation on show `ms` into it (0 for a still photo).
+  int frameAt(double ms) const {
+    if (streamed) return int(frames.size()) - 1;
+    if (!animated()) return 0;
+    if (over(ms)) return int(frames.size()) - 1;
+    const double into = std::fmod(ms, double(totalDelay));
+    double acc = 0;
+    for (size_t i = 0; i < delays.size(); i++) {
+      acc += delays[i];
+      if (into < acc) return int(i);
+    }
+    return 0;
+  }
 };
 
 enum class Act {
@@ -64,11 +93,14 @@ enum class Act {
 struct Editor;  // viewer_edit.h
 enum class EditTab;
 
+// A bubble's side: a plain one, ‹ and › beside the orb, and the orb (the zoom value is a pill).
+constexpr float kBubbleSide = 38, kBigBubbleSide = 42, kOrbSide = 54;
+
 struct Bubble {
   Act act = Act::None;
-  int index = 0;         // place in the entrance's stagger
-  float w = 38, h = 38;  // 38 normal, 42 big, 54 the orb; the zoom value is a pill
-  bool orb = false, big = false, pill = false;
+  int index = 0;  // place in the entrance's stagger
+  float w = kBubbleSide, h = kBubbleSide;
+  bool orb = false, pill = false;
   const char* icon = nullptr;
   float iconSize = 17;
   bool filledIcon = false;
@@ -79,6 +111,19 @@ struct Bubble {
   RectF rect;  // laid out each frame
   Tween hover{0}, press{0}, sel{0}, focus{0}, ty{0}, sc{1}, iconPop{1}, in{1};
 };
+
+// A toolbar's bubble as it is built: what it does, its icon, its tooltip and its turn to come in.
+struct BubbleDef {
+  Act act;
+  const char* icon;
+  float iconSize;
+  const wchar_t* tip;
+  int index;
+};
+
+// A photo's shadow at rest, and deeper while it is held.
+inline const BoxShadow kPhotoShadow{0, 5, 12, 0, rgba(0, 0, 0, 0.4f)};
+inline const BoxShadow kHeldShadow{0, 16, 34, 0, rgba(0, 0, 0, 0.55f)};
 
 // A clickable spot inside a panel.
 struct Spot {
@@ -99,6 +144,11 @@ struct PanelRow {
   float y = 0;  // from the panel's top
 };
 
+struct PanelRows {
+  std::vector<PanelRow> rows;
+  float height = 0;  // the panel's whole height, as if it did not scroll
+};
+
 enum class Entrance { Pop, Next, Prev };
 
 class Viewer {
@@ -106,12 +156,14 @@ class Viewer {
   // hidden: test mode, never shown. card: the library's card the photo flies from.
   bool create(const std::wstring& path, bool hidden = false, const ScreenCard& card = {});
   void applySettings();  // Ajustes or Windows' own changed
-  // For CHRONO2_BENCH: how it moves, and waiting for the graphics card.
+  // For the tests that measure it: how it moves, and waiting for the graphics card.
   float zoomNow() const { return scale_; }
   bool movingNow() const { return moving_; }
   bool waitingNow() const { return !loaded_ && error_.empty(); }  // nothing of the photo to show yet
   bool previewNow() const { return loaded_ && photo_ && photo_->preview; }
   void finish() { gfx_.finish(); }
+  uint64_t videoMemory() const { return gfx_.videoMemory(); }
+  Player::FrameCounts videoFrames() const { return player_.frameCounts(); }
   void capture(const std::wstring& png, bool alpha = false) {  // test mode: saves the next frame
     gfx_.captureNext(png, alpha);
     dirty_ = true;
@@ -139,6 +191,8 @@ class Viewer {
   std::function<ScreenCard(const std::wstring& back)> onLeaving;
   std::function<void(const std::wstring& path)> onCatch, onLetGo;
   std::function<void()> onWritten;  // the editor wrote a photo
+  // What it was asked to open is a photo or a video, and is there.
+  std::function<void(const std::wstring& path)> onOpened;
   float windowOpacity() const { return closing_ && leave_ == Leave::Fade ? float(fade_.value()) : 1.f; }  // test mode
 
  private:
@@ -146,19 +200,49 @@ class Viewer {
                             kTimerWait = 6, kTimerThumbs = 20, kTimerWhole = 21;
   static LRESULT CALLBACK proc(HWND, UINT, WPARAM, LPARAM);
   LRESULT handle(UINT msg, WPARAM wp, LPARAM lp);
+  // The window's messages by group (viewer.cpp): each answers its own, or leaves it to Windows.
+  std::optional<LRESULT> workerMessage(UINT msg, WPARAM wp, LPARAM lp);
+  std::optional<LRESULT> windowMessage(UINT msg, WPARAM wp, LPARAM lp);
+  std::optional<LRESULT> mouseMessage(UINT msg, WPARAM wp, LPARAM lp);
+  std::optional<LRESULT> keyMessage(UINT msg, WPARAM wp, LPARAM lp);
+  bool makeWindow();
+  void readRefreshRate();
+  void startLoader();
+  void holdFor(const ScreenCard& card);
+  void stayOpen();
+  void onTile(WPARAM giantId, Tile* raw);
+  void onFrameRead(Frame* raw);
+  void onDpiChanged(UINT dpi, const RECT& suggested);
+  void onActivated(bool active);
+  void onTimer(UINT_PTR id);
+  void onDestroyed();
+  void onMouseMove(WPARAM wp, LPARAM lp);
+  void onCaptureLost();
 
   // Files and loading.
   void initialize(const Entry& file);
   void load(Entrance kind);
   void onDecoded(Decoded* d);
+  void onLightCopy(const Decoded& d, bool mine);
+  void keepWhole(const std::shared_ptr<Photo>& p);
+  void takePlace(const std::shared_ptr<Photo>& p);
+  void dropOutdated(const Entry& file);
+  bool dropOldest(std::vector<std::shared_ptr<Photo>>& list);
   void onScanned(Scan* s);
   std::shared_ptr<Photo> upload(const Decoded& d);
+  void uploadSvg(const Decoded& d, Photo& p);
+  void openOnCard(const Decoded& d, Photo& p);
+  bool uploadPixels(const Decoded& d, Photo& p);
+  void makeLevels(Photo& p, UINT w, UINT h);
   ID2D1Bitmap1* bitmapOf(Photo::Level& level);
   std::shared_ptr<Photo> cached(const std::wstring& path);
   std::shared_ptr<Photo> light(const std::wstring& path);
   void show(std::shared_ptr<Photo> p);
   void bubblesIn();
   void broken(const std::wstring& reason);
+  void showBroken(const std::wstring& reason);
+  void found(const std::wstring& path);  // there is a file there
+  void tellStore();
   void prefetch();
   void refreshNeighbors();
   void sortFiles();
@@ -175,14 +259,19 @@ class Viewer {
   D2D1_POINT_2F limits() const;
   float rubber(float value, float limit, float size) const;
   void step(float f);
+  void followZoom(float f);
+  void goHome(float f);
+  void stepAxis(float& place, float& speed, float limit, float f) const;
   bool settled() const;
   void tick();
+  void settle();
   void setZoom(float next, const POINT* at = nullptr);
   void fit(bool instant = false);
   void center();
   void rotate(int delta);
   void stopMotion();
-  void release(bool momentum);
+  void dropDrag();   // the photo stays where it was let go
+  void throwDrag();  // and glides on with the drag's speed
   RectF photoBox() const;  // where the photo is on screen (rotated bounds), DIPs
   bool overPhoto(float x, float y) const;
 
@@ -192,18 +281,31 @@ class Viewer {
   void toggleSlideshow();
   void restartSlideshow();
   void close();
+  void stopForClosing();
+  void letGoOnTheWay();
+  void flyBack(const RectF& to, float radius);
+  void dropDialog();
   void wake();
   void approach(float x, float y);
   void placeOnWorkArea();
+  void coverMonitor();
 
   // Input.
   void mouseDown(float x, float y, bool doubleClick);
+  void pressMini(float x, float y, bool doubleClick);
+  void grab(float x, float y, bool doubleClick);
+  void doubleClickPhoto(float x, float y);
   void mouseMove(float x, float y, bool leftDown);
   void mouseUp(float x, float y);
   void wheel(float deltaY, float deltaX, float x, float y);
   void key(WPARAM vk, bool repeat);
   void character(wchar_t c, bool repeat);
   void activate(Act act, int value = 0);
+  bool buttonLit() const;
+  void pressLit();
+  void pickTrack(Act act, int index);
+  void showInFolder();
+  void ctrlKey(WPARAM vk, bool shift);
   Bubble* bubbleAt(float x, float y);
   const Spot* spotAt(float x, float y) const;
   bool overPanel(float x, float y) const;
@@ -216,22 +318,63 @@ class Viewer {
 
   // Drawing (viewer_draw.cpp).
   void buildBubbles();
+  static Bubble toolbarBubble(const BubbleDef& d);
+  void buildCloseBubble();
   void dressOrb();  // the orb as Editar or as the slideshow
   void settleBubble(Bubble& b, bool focused);
+  void settleClose(Bubble& b, bool focused);
   void drawChecker(const RectF& box, const D2D1::Matrix3x2F& world, float opacity);
   void layout();
+  void updateBubbles();
+  void placeBubbles();
+  void settleBubbles();
+  void layoutPanels();
+  void stepWhatIsDue(double t);
+  bool landed() const;
+  bool finishClosing(double t);
+  void drawUnderDialog(double t);
+  void drawOverScene(double t);
   void drawScene(double t);
   void drawPhoto(double t);
+  struct PhotoPose;  // viewer_draw.cpp
+  PhotoPose entrancePose(double t) const;
+  void pushFlight(double t, PhotoPose& pose);
+  void layStored(PhotoPose& pose) const;
+  ID2D1Bitmap1* photoBitmap(PhotoPose& pose, int frame);
+  void drawPhotoShadow(double t, const PhotoPose& pose, ID2D1Bitmap1* bmp);
+  ComPtr<ID2D1Image> photoShape(const PhotoPose& pose, ID2D1Bitmap1* bmp);
+  void drawSvgPhoto(const PhotoPose& pose);
+  void drawPhotoPixels(const PhotoPose& pose, ID2D1Bitmap1* bmp, int frame, bool ask, float right);
+  D2D1_INTERPOLATION_MODE photoMode(const PhotoPose& pose, ID2D1Bitmap1* bmp) const;
   void drawChrome(double t);
   void warm();
-  void drawBubble(Bubble& b, double t, float groupOpacity, float groupY);
+  void drawBubble(const Bubble& b, double t, float groupOpacity, float groupY);
+  struct BubbleLook;  // viewer_draw.cpp
+  BubbleLook bubbleLook(const Bubble& b, double t, float groupOpacity) const;
+  void drawBubbleGlass(const Bubble& b, double t, const BubbleLook& look);
+  void drawBubbleContent(const Bubble& b, double t, const D2D1::Matrix3x2F& world, float opacity);
   void drawGlassPanel(const RectF& r, float radius, float opacity, const D2D1::Matrix3x2F& world);
   void drawInfo(double t);
+  struct InfoRow;     // viewer_draw.cpp
+  struct InfoLayout;  // viewer_draw.cpp
+  std::vector<InfoRow> infoRows() const;
+  std::wstring audioSummary(const VideoTrack& a) const;
+  InfoLayout measureInfo();
+  void placeInfo(float full, double t);
+  void placeInfoSpots(const InfoLayout& info, float scroll);
+  void drawFavoritePill(const InfoLayout& info, double t, float opacity);
+  void drawCheckerBox(const InfoLayout& info, float opacity);
   // The panel over the toolbar: what it holds, where, and drawn.
-  std::vector<PanelRow> panelRows(float& height) const;
+  PanelRows panelRows() const;
+  float panelMiddle() const;
   void layoutPanel(float over, float bottom);
   void openPanel(bool subtitles);
   void drawPanel(double t);
+  bool hotSpot(Act act, int value) const;
+  void drawPlate(const RectF& b, bool on, bool under, float opacity);
+  void drawRates(float y, float inner, float opacity);
+  void drawChoiceRow(const PanelRow& row, const RectF& b, float opacity);
+  std::wstring cutToFit(const std::wstring& name, float room);
   void drawCapsule(const RectF& lane, float opacity);
   void drawError(double t);
   void askTip(const std::wstring& text, const RectF& anchor);
@@ -258,7 +401,7 @@ class Viewer {
   bool videoChar(wchar_t c, bool repeat);
   void buildVideoBubbles();
   void layoutVideo();
-  int trackAt(float x, float y) const;  // kSeek, kVolume or 0
+  int trackAt(float x, float y) const;  // kSeek, kVolume, a panel's scroll bar or 0
   bool trackMouse(UINT msg, float x, float y);
   double seekAt(float x) const;
   void drawVideoControls(double t);
@@ -266,10 +409,17 @@ class Viewer {
   void drawRail(const RectF& track, float played, float thick, float opacity, bool focused);
   void drawSubtitles(double t);  // the ones that are only text, under the glass
   void placeSubtitles();         // mpv's own rise over the controls too
+  float subtitleClearance() const;
   void pickSubtitle();
   void drawOsd(double t);
   void flash(const std::wstring& text);
   std::vector<MenuItem> videoItems();
+  MenuItem speedMenu();
+  MenuItem soundMenu();
+  MenuItem subtitleMenu();
+  MenuItem pictureMenu();
+  MenuItem endMenu();
+  MenuItem chapterMenu();
   void rememberPlace();  // where a long video was left, or that it was seen
   void grabFrame(bool save);  // Guardar fotograma, or Copiar fotograma
   bool mediaKey(MediaKey key, double seconds, bool fromWindows);
@@ -294,6 +444,7 @@ class Viewer {
   void stopEditing();
   void dropEditor();
   void leaveEditing(std::function<void()> then, bool closing = false);
+  bool mayEndSession(LPARAM how);
   void saveEdit(bool copy);
   void storeEdit(bool replace, std::function<void()> then);
   void restoreOriginal(const std::wstring& path);
@@ -327,6 +478,11 @@ class Viewer {
   void focusKept();
   bool editKey(WPARAM vk, bool repeat);
   void layoutEdit();
+  void layoutEditTools();
+  void sizeEditPills();
+  void layoutEditControls();
+  void placeCropFrame();
+  void settleEditControls();
   bool editBusy(double t) const;
   void drawEdit(double t);
   void drawCrop(double t);
@@ -339,6 +495,7 @@ class Viewer {
   uint64_t editTicket_ = 0;
   bool hasOriginal_ = false;  // the photo on show has its original kept
   bool animated_ = false;     // a PNG or a WebP that moves: like a GIF, it is not edited
+  bool severalPages_ = false;  // a TIFF of which only the first page shows: it is only saved as a copy
   int orbKind_ = -1;          // how the orb is dressed (1: Editar)
   bool keyed_ = false;        // the last press was a key's: a question shows where the keys start
 
@@ -349,7 +506,8 @@ class Viewer {
   struct Wall {
     bool on = false;
     bool fill = false;       // Rellenar pantalla, or Toda la foto
-    double shape = 16.0 / 9;  // the screen's width over its height
+    int turnedBefore = 0;    // how the viewer had the photo turned
+    double shape = 16.0 / 9;  // the screen's width over its height (if Windows cannot say)
     RectF frame;             // on screen, its lines on whole pixels
     Tween in{1};
   } wall_;
@@ -358,6 +516,7 @@ class Viewer {
   void startWallpaper();
   void leaveWallpaper();
   void setWallpaperNow();
+  actions::WallPart framedPart() const;
   void wallMode(bool fill);
   void turnWall(int direction);
   void buildWallBubbles();
@@ -373,12 +532,15 @@ class Viewer {
   void openMenu(float x, float y);
   std::vector<MenuItem> menuItems();
   MenuItem albumItem();  // "Agregar al álbum"
-  void notify(const std::wstring& text, int kind = 0);  // kind: 0 done, 1 error, 2 busy (stays)
+  enum class NoticeKind { Done, Error, Busy };  // a busy one stays, with a spinner
+  void notify(const std::wstring& text, NoticeKind kind = NoticeKind::Done);
   void onAction(struct ActionDone* done);
   void copyImage();
   void copyPath();
   void saveAs();
   void print();
+  void openWith();
+  void askRestore();
   void toggleFavorite();
   void toggleAlbum(const std::wstring& id);
   void openResize();
@@ -395,6 +557,10 @@ class Viewer {
   void drawMenu(double t);
   void drawNotice(double t);
   void drawDialog(double t);
+  void drawDialogField(bool invalid, float opacity, double t);
+  bool drawNameBody(float y, float opacity, double t);
+  bool drawResizeBody(const D2D1::Matrix3x2F& world, float y, float opacity, double t);
+  void drawSizeChoice(const D2D1::Matrix3x2F& world, UINT width, float opacity, double t);
   // A question with its answers: `then` gets the one picked, or -1.
   void ask(const std::wstring& title, const std::wstring& text, std::vector<std::wstring> answers, int start,
            std::function<void(int)> then);
@@ -405,18 +571,21 @@ class Viewer {
   void drawAsk(double t);
   void drawPill(const RectF& r, const std::wstring& label, bool orb, float hover, float opacity, const char* icon = nullptr,
                 float size = 12, float iconScale = 1, const D2D1_COLOR_F* iconInk = nullptr);
+  void drawPillGlass(const RectF& r, bool orb, float hover, float opacity);
+  void drawPillLabel(const RectF& r, const std::wstring& label, bool orb, float opacity, const char* icon = nullptr,
+                     float size = 12, float iconScale = 1, const D2D1_COLOR_F* iconInk = nullptr);
   Tween heartPop_{1};  // Guardar en favoritos: the heart pops (heart-pop, 0.6 s) as it turns on
   bool uiBusy(double t);
 
   HWND hwnd_ = nullptr;
   Gfx gfx_;
-  Loader loader_;
+  std::shared_ptr<Loader> loader_ = std::make_shared<Loader>();
   Settings settings_;
   SortOrder order_;
   bool dirty_ = true;
 
   // The video on show.
-  enum { kSeek = 1, kVolume = 2, kPanelBar = 3 };
+  enum { kSeek = 1, kVolume = 2, kPanelBar = 3, kInfoBar = 4 };
   static constexpr int kFocusSeek = 100, kFocusVolume = 101;  // the keyboard's focus on them
   Player player_;
   bool hidden_ = false;  // test mode
@@ -424,9 +593,16 @@ class Viewer {
   bool barVideo_ = false;  // the toolbar is a video's
   bool chained_ = false;   // it follows one that ended: it plays whatever Ajustes says
   bool autoplay_ = true;
-  double resumeAt_ = 0;    // where the next load starts, playing or not as it was (keepPlace)
-  int resumePlays_ = -1;
-  bool ended_ = false;     // it ended, and what comes next waits for the menu or a dialog to close
+  // How the video was when its engine started over (keepPlace).
+  struct Kept {
+    double at = 0;
+    bool playing = false;
+    int rotation = 0;
+    double aspect = 0;
+    bool cover = false;
+  };
+  std::optional<Kept> kept_, again_;  // for the next load, and what the current one goes on from
+  bool ended_ = false;     // it ended, and what comes next waits for the menu, a dialog or a held bar
   double aspect_ = 0;      // Proporción: width over height, or 0 for its own
   bool cover_ = false;     // Recortar para llenar
   Settings::AfterEnd afterEnd_ = Settings::AfterEnd::Stop;
@@ -462,6 +638,8 @@ class Viewer {
   std::vector<Entry> files_;
   int index_ = 0;
   Entry current_;
+  std::wstring opened_;  // what it was asked to open, until it is known to be there (onOpened)
+  std::wstring failed_;  // why the photo cannot be shown, while the loader looks whether it was deleted
   uint64_t request_ = 0, scanTicket_ = 0;
   std::shared_ptr<Photo> photo_;
   std::vector<std::shared_ptr<Photo>> cache_;
@@ -487,6 +665,16 @@ class Viewer {
   Sharp sharp_, sharpB_;  // the photo on show's, and those of the one it is compared with
   uint64_t pieceFrame_ = 0;
   void syncGiant(Sharp& s, const Photo* photo);
+  // The long animation on show, or the one compared with it: where its frames come from, and when the
+  // one on show gives way to the next.
+  struct Strip {
+    std::shared_ptr<Photo> photo;
+    std::unique_ptr<Reel> reel;
+    double start = 0, due = 0;
+    void clear();
+  };
+  Strip strip_, stripB_;
+  void syncReel(Strip& s, const std::shared_ptr<Photo>& photo, double start);
   void takePieces(Sharp& s);
   // `shown`: the photo's device pixels per stored pixel.
   // Between `left` and `right` of the window, where the photo shows.
@@ -516,6 +704,7 @@ class Viewer {
   void syncCompare();
   bool comparing() const;                             // on, and with something of the other photo to show
   float compareLine() const;                          // the line's x
+  float onComparedPhoto(float x) const;               // x, kept over the photo
   bool compareSpan(float& top, float& bottom) const;  // where it shows
   RectF compareKnob() const;
   bool overCompare(float x, float y) const;
@@ -538,6 +727,7 @@ class Viewer {
     float x = 0, y = 0;
   };
   Point pos_, raw_, vel_, anchor_;
+  Point pointOf(LPARAM lp) const;  // a mouse message's place in the window, in DIPs
   float scale_ = 1, target_ = 1;
   bool homing_ = false, fitted_ = true, oversized_ = false;
   int rotation_ = 0;
@@ -553,9 +743,11 @@ class Viewer {
     bool backdrop = false;
   };
   std::unique_ptr<Drag> drag_;
+  std::unique_ptr<Drag> endDrag();
   double lastStep_ = 0, refresh_ = 1.0 / 60;  // the last frame that moved it, and the screen's own rate
   bool moving_ = false;
   int late_ = 0;  // frames in a row that came late as it moved: past three it is drawn the plain way until it rests
+  static constexpr int kLateFrames = 3;
   Tween lift_{0};        // the photo lifts while held
 
   // Chrome.
@@ -567,7 +759,10 @@ class Viewer {
   Tween panelScroll_{0};
   float panelMax_ = 0;       // how far it scrolls
   RectF panelBar_;           // its scroll bar's capsule
-  float panelGrab_ = 0;
+  Tween infoScroll_{0};      // the same of Información
+  float infoMax_ = 0;
+  RectF infoBar_;
+  float panelGrab_ = 0;      // where on the capsule the mouse took it
   Tween infoIn_{1}, orderIn_{1};
   RectF infoRect_, orderRect_, errorRect_;
   std::vector<Spot> spots_, infoSpots_;
@@ -604,8 +799,9 @@ class Viewer {
   float leaveScrim_ = 1, leaveCinema_ = 0;
   RectF letBox_;
   void takeOff();
-  void release();
+  void showWithoutCard();
   void entered();
+  void land();
   void stepFlight(double t);
   RectF flightBox(float& radius) const;
   RectF toStage(const ScreenCard& card) const;
@@ -628,9 +824,10 @@ class Viewer {
   PopupMenu menu_;
   int menuHotPanel_ = -1, menuHotItem_ = -1, menuDownPanel_ = -1, menuDownItem_ = -1;
   std::wstring notice_;
-  int noticeKind_ = 0;
+  NoticeKind noticeKind_ = NoticeKind::Done;
   bool noticeShown_ = false;
   enum class DialogKind { None, Name, Resize, Ask };
+  void openDialog(DialogKind kind);
   enum DialogSpot { kDlgClose, kDlgCancel, kDlgOk, kDlgField, kDlgChoice0, kDlgChoice1, kDlgChoice2, kDlgOutside };
   struct Dialog {
     DialogKind kind = DialogKind::None;
@@ -652,6 +849,7 @@ class Viewer {
     bool keyed = false;  // and whether that shows
   } dialog_;
   int caretPhase_ = 0;
+  static constexpr double kCaretBlink = 0.53;  // a text field's caret: shown, then hidden, this long each
 
   // Tooltip.
   std::wstring tipText_;

@@ -5,10 +5,18 @@
 
 #include "actions.h"
 #include "edit_files.h"
+#include "library_look.h"
 
 #include <shellapi.h>
 
 namespace {
+
+constexpr UINT kToastMs = 2800;  // a notice that is not busy goes after this
+// The dialogs drawn ahead of time (warmDialogs): Ajustes' three pages, "Acerca de" and the shortcuts.
+constexpr int kWarmDialogs = 5, kWarmAbout = 3;
+constexpr UINT kWarmRetryMs = 400, kWarmNextMs = 150;
+constexpr DWORD kInputQuietMs = 350;  // the user's own input this recent makes it wait,
+constexpr int kMostWaits = 20;        // but only so many times in a row
 
 std::wstring trim(const std::wstring& s) {
   const size_t a = s.find_first_not_of(L" \t\r\n");
@@ -50,7 +58,7 @@ void Library::openSortMenu(Hot owner) {
       items.push_back(std::move(it));
     }
   } else {
-    static const wchar_t* labels[] = {L"Chicas", L"Medianas", L"Grandes"};
+    const wchar_t* labels[] = {say::smallSize(), say::mediumSize(), say::largeSize()};
     static const wchar_t* sizes[] = {L"small", L"medium", L"large"};
     for (int i = 0; i < 3; i++) {
       MenuItem it{labels[i]};
@@ -80,43 +88,43 @@ std::vector<MenuItem> Library::cardItems(int card) {
   // Copying, saving, resizing, printing and the wallpaper are for photos; a video keeps the rest.
   const bool photo = !isVideo(file.ext);
   if (photo)
-    items.push_back({L"Copiar imagen", "copy", false, false, -1, {}, [this, path] {
-                       notify(L"Copiando imagen…", true);
+    items.push_back({say::copyPicture(), "copy", false, false, -1, {}, [this, path] {
+                       notify(say::copyingPicture(), true);
                        actions::copyImage(hwnd_, path);
                      }, L"Ctrl+C"});
-  items.push_back({L"Copiar ruta", "link", false, false, -1, {}, [this, path, run] {
+  items.push_back({say::copyPath(), "link", false, false, -1, {}, [this, path, run] {
                      const std::wstring error = actions::copyPath(hwnd_, path);
-                     if (error.empty()) notify(L"Ruta copiada.");
+                     if (error.empty()) notify(say::pathCopied());
                      run(error);
-                   }, L"Ctrl+Mayús+C"});
+                   }, say::ctrlShiftC()});
   if (photo)
-    items.push_back({L"Guardar como…", "save", true, false, -1, {}, [this, path] { actions::saveAs(hwnd_, path, 0); }, L"Ctrl+S"});
+    items.push_back({say::saveAsMore(), "save", true, false, -1, {}, [this, path] { actions::saveAs(hwnd_, path, 0); }, L"Ctrl+S"});
   if (actions::decodable(file.ext))
-    items.push_back({L"Cambiar tamaño…", "scaling", false, false, -1, {}, [this, path] { openResize(path); }});
+    items.push_back({say::resizeMore(), "scaling", false, false, -1, {}, [this, path] { openResize(path); }});
   // Editar, as in the viewer's menu: the photo opens with the editor out.
   if (photo && edit::editable(file.ext))
-    items.push_back({L"Editar", "pencil", false, false, -1, {}, [this, path, at] {
+    items.push_back({say::edit(), "pencil", false, false, -1, {}, [this, path, at] {
                        const int card = at(path);
                        if (card < 0 || !onEdit) return;
                        sound(Cue::Click);
                        onEdit(cards_[card].file);
                      }, L"E"});
   if (photo)
-    items.push_back({L"Imprimir…", "printer", false, false, -1, {}, [path, run] { run(actions::print(path)); }, L"Ctrl+P"});
+    items.push_back({say::printMore(), "printer", false, false, -1, {}, [path, run] { run(actions::print(path)); }, L"Ctrl+P"});
   // The photo opens with the wallpaper's frame out, to pick the part that becomes the wallpaper.
   if (photo && actions::wallpaperable(file.ext))
-    items.push_back({L"Establecer como fondo de pantalla…", "wallpaper", false, false, -1, {}, [this, path, at] {
+    items.push_back({say::setWallpaperMore(), "wallpaper", false, false, -1, {}, [this, path, at] {
                        const int card = at(path);
                        if (card < 0 || !onWallpaper) return;
                        sound(Cue::Click);
                        onWallpaper(cards_[card].file);
                      }});
   const bool favorite = store().favorite(path);
-  items.push_back({favorite ? L"Quitar de favoritos" : L"Guardar en favoritos", "heart", true, false, -1, {},
+  items.push_back({favorite ? say::removeFavorite() : say::addFavorite(), "heart", true, false, -1, {},
                    [this, path, at] { toggleFavorite(at(path)); }});
   // "Agregar al álbum": a check marks the albums that hold it, and picking one puts it in or
   // takes it out.
-  MenuItem albums{L"Agregar al álbum", "images"};
+  MenuItem albums{say::addToAlbum(), "images"};
   for (auto& a : store().albums) {
     MenuItem it{a.name};
     it.checked = std::find(a.paths.begin(), a.paths.end(), path) != a.paths.end();
@@ -124,14 +132,14 @@ std::vector<MenuItem> Library::cardItems(int card) {
     it.action = [this, id, path] { toggleAlbum(id, path); };
     albums.items.push_back(std::move(it));
   }
-  albums.items.push_back({L"Nuevo álbum…", "plus", !store().albums.empty(), false, -1, {},
+  albums.items.push_back({say::newAlbumMore(), "plus", !store().albums.empty(), false, -1, {},
                           [this, path] { newAlbum({path}); }});
   items.push_back(std::move(albums));
   if (selected_.kind == TabKind::Recent || selected_.kind == TabKind::Album)
-    items.push_back({selected_.kind == TabKind::Album ? L"Quitar del álbum" : L"Quitar de Recientes", "x", false, false,
+    items.push_back({selected_.kind == TabKind::Album ? say::removeFromAlbum() : say::removeFromRecent(), "x", false, false,
                      -1, {}, [this, path, at] { takeOut(at(path)); }});
-  items.push_back({L"Abrir con…", "app_window", true, false, -1, {}, [path, run] { run(actions::openWith(path)); }});
-  items.push_back({L"Mostrar en la carpeta", "folder_open", false, false, -1, {}, [this, path] { showInFolder(path); }});
+  items.push_back({say::openWith(), "app_window", true, false, -1, {}, [path, run] { run(actions::openWith(path)); }});
+  items.push_back({say::showInFolder(), "folder_open", false, false, -1, {}, [this, path] { showInFolder(path); }});
   return items;
 }
 
@@ -151,18 +159,19 @@ std::vector<MenuItem> Library::chosenItems() {
     photos = photos && !isVideo(cards_[i].file.ext);
   }
   if (paths.size() == 2 && photos)
-    items.push_back({L"Comparar", "square_split_horizontal", false, false, -1, {}, [this] { compareChosen(); }, L"V"});
+    items.push_back({say::compare(), "square_split_horizontal", false, false, -1, {}, [this] { compareChosen(); }, L"V"});
   const bool favorites = std::all_of(paths.begin(), paths.end(), [](auto& p) { return store().favorite(p); });
-  items.push_back({favorites ? L"Quitar de favoritos" : L"Guardar en favoritos", "heart", !items.empty(), false, -1, {},
+  items.push_back({favorites ? say::removeFavorite() : say::addFavorite(), "heart", !items.empty(), false, -1, {},
                    [this, paths, favorites] {
                      for (auto& p : paths) store().setFavorite(p, !favorites);
+                     keepKnown(paths);
                      save();
                      sound(favorites ? Cue::Unfavorite : Cue::Favorite);
                      if (favorites && selected_.kind == TabKind::Favorites) takeOutAll(paths);
                      dirty_ = true;
                    }});
   // "Agregar al álbum": a check marks the albums that hold them all.
-  MenuItem albums{L"Agregar al álbum", "images"};
+  MenuItem albums{say::addToAlbum(), "images"};
   for (auto& a : store().albums) {
     MenuItem it{a.name};
     const bool inside = std::all_of(paths.begin(), paths.end(), [&](auto& p) {
@@ -178,17 +187,18 @@ std::vector<MenuItem> Library::chosenItems() {
       if (inside)
         for (auto& p : paths) store().removeFromAlbum(id, p);
       else store().addToAlbum(id, paths);
+      keepKnown(paths);
       changed();
-      notify((inside ? L"Ya no están en «" : L"Ya están en «") + name + L"».");
+      notify(say::with(inside ? say::allOutOfAlbum : say::allInAlbum, name));
     };
     albums.items.push_back(std::move(it));
   }
-  albums.items.push_back({L"Nuevo álbum…", "plus", !store().albums.empty(), false, -1, {}, [this, paths] { newAlbum(paths); }});
+  albums.items.push_back({say::newAlbumMore(), "plus", !store().albums.empty(), false, -1, {}, [this, paths] { newAlbum(paths); }});
   items.push_back(std::move(albums));
   if (selected_.kind == TabKind::Recent || selected_.kind == TabKind::Album)
-    items.push_back({selected_.kind == TabKind::Album ? L"Quitar del álbum" : L"Quitar de Recientes", "x", false, false,
+    items.push_back({selected_.kind == TabKind::Album ? say::removeFromAlbum() : say::removeFromRecent(), "x", false, false,
                      -1, {}, [this, paths] { takeOutAll(paths); }});
-  items.push_back({L"Desmarcar", "circle_check", true, false, -1, {}, [this] { clearChosen(); }, L"Esc"});
+  items.push_back({say::unmark(), "circle_check", true, false, -1, {}, [this] { clearChosen(); }, L"Esc"});
   return items;
 }
 
@@ -201,6 +211,32 @@ void Library::onAction(ActionDone* raw) {
   } else if (!done->done.empty()) {
     notify(done->done);
   }
+  dirty_ = true;
+}
+
+void Library::onStore(StoreNews news) {
+  if (news == StoreNews::Read) {
+    // The bar, the section and the photos start again from what the file holds.
+    store().catchUp();
+    if (store().unread()) return;
+    barPress_.reset();
+    dropCarried(true);
+    initBar();
+    applySettings();
+    if (selected_.kind == TabKind::Recent) openStartTab();
+    refresh();
+  }
+  tellStore();
+}
+
+// The banner says what is wrong with library.json, once, and goes when it no longer is.
+void Library::tellStore() {
+  if (aside_) return;
+  const std::wstring notice = store().notice();
+  if (notice == storeNotice_) return;
+  if (error_ == storeNotice_) error_.clear();
+  storeNotice_ = store().told = notice;
+  if (!notice.empty()) showError(notice);
   dirty_ = true;
 }
 
@@ -233,18 +269,18 @@ void Library::contextMenu(float x, float y) {
   const Tab tab = barRows_[id.a].tab;
   if (tab.kind == TabKind::Album) {
     const std::wstring album = tab.id;
-    openMenu({{L"Renombrar", "pencil", false, false, -1, {}, [this, album] { renameAlbum(album); }},
-              {L"Eliminar álbum", "trash", false, false, -1, {},
+    openMenu({{say::rename(), "pencil", false, false, -1, {}, [this, album] { renameAlbum(album); }},
+              {say::deleteAlbum(), "trash", false, false, -1, {},
                [this, album] { openDialog(DialogKind::Delete, album); }}},
              x, y, false);
   } else if (tab.kind == TabKind::Folder) {
     // Taking a folder out only takes it out of the bar, and adding it back takes two clicks, so
     // unlike an album it asks nothing.
     const std::wstring folder = tab.id;
-    openMenu({{L"Abrir en el Explorador", "folder_open", false, false, -1, {},
+    openMenu({{say::openInExplorer(), "folder_open", false, false, -1, {},
                [folder] {
                  if (!actions::gDry) ShellExecuteW(nullptr, L"open", plainPath(folder).c_str(), nullptr, nullptr, SW_SHOWNORMAL); }},
-              {L"Quitar de Chrono", "x", false, false, -1, {}, [this, folder] { removeFolder(folder); }}},
+              {say::removeFromChrono(), "x", false, false, -1, {}, [this, folder] { removeFolder(folder); }}},
              x, y, false);
   }
 }
@@ -253,7 +289,7 @@ void Library::contextMenu(float x, float y) {
 // Albums and folders
 
 void Library::changed() {
-  error_.clear();
+  if (error_ != storeNotice_) error_.clear();
   save();
   refresh();
   dirty_ = true;
@@ -271,7 +307,7 @@ void Library::notify(const std::wstring& text, bool busy) {
   toastShown_ = true;
   toastBusy_ = busy;
   KillTimer(hwnd_, kTimerToast);
-  if (!busy) SetTimer(hwnd_, kTimerToast, 2800, nullptr);
+  if (!busy) SetTimer(hwnd_, kTimerToast, kToastMs, nullptr);
   // The pointer waits with it, without waiting for the mouse to move.
   POINT at;
   if (GetCursorPos(&at) && WindowFromPoint(at) == hwnd_) updateCursor();
@@ -280,20 +316,22 @@ void Library::notify(const std::wstring& text, bool busy) {
 
 void Library::newAlbum(const std::vector<std::wstring>& paths) {
   // In its row of the bar, or in a dialog while the bar holds only icons (or for a photo).
-  if (!paths.empty() || barWidth() < 100 || barHidden_) {
+  if (!paths.empty() || barIconsOnly() || barHidden_) {
     openDialog(DialogKind::Name, L"", paths);
     return;
   }
   edit_ = {};
   edit_.active = true;
   edit_.field.typed = now();
+  layoutBar();
+  revealBar({Hot::EditField});
   dirty_ = true;
 }
 
 void Library::renameAlbum(const std::wstring& id) {
   const Album* a = store().album(id);
   if (!a) return;
-  if (barWidth() < 100 || barHidden_) {
+  if (barIconsOnly() || barHidden_) {
     openDialog(DialogKind::Name, id);
     return;
   }
@@ -303,6 +341,8 @@ void Library::renameAlbum(const std::wstring& id) {
   edit_.field.text = a->name;
   edit_.field.all();
   edit_.field.typed = now();
+  layoutBar();
+  revealBar({Hot::EditField});
   dirty_ = true;
 }
 
@@ -327,7 +367,10 @@ void Library::commitEdit() {
   const bool created = edit_.id.empty();
   edit_ = {};
   changed();
-  if (created) pick({TabKind::Album, id});
+  if (created) {
+    pick({TabKind::Album, id});
+    followTab();
+  }
 }
 
 void Library::cancelEdit() {
@@ -350,8 +393,9 @@ void Library::toggleAlbum(const std::wstring& id, const std::wstring& path) {
   const std::wstring name = a->name;
   if (inside) store().removeFromAlbum(id, path);
   else store().addToAlbum(id, {path});
+  keepKnown({path});
   changed();
-  notify((inside ? L"Ya no está en «" : L"Ya está en «") + name + L"».");
+  notify(say::with(inside ? say::nowOutOfAlbum : say::nowInAlbum, name));
 }
 
 void Library::deleteAlbum(const std::wstring& id) {
@@ -360,6 +404,7 @@ void Library::deleteAlbum(const std::wstring& id) {
   if (selected_.kind == TabKind::Album && selected_.id == id) pick({});
   indicatorReady_ = false;
   changed();
+  keepKeysOnTab();
 }
 
 void Library::removeFolder(const std::wstring& path) {
@@ -368,6 +413,7 @@ void Library::removeFolder(const std::wstring& path) {
   if (selected_.kind == TabKind::Folder && selected_.id == path) pick({});
   indicatorReady_ = false;
   changed();
+  keepKeysOnTab();
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -406,7 +452,7 @@ void Library::openDialog(DialogKind kind, const std::wstring& albumId, const std
 // the theme changes: one at a time, since each takes that long.
 void Library::warmDialogs() {
   KillTimer(hwnd_, kTimerWarm);
-  if (warm_ >= 5 || !hwnd_) return;
+  if (warm_ >= kWarmDialogs || !hwnd_) return;
   const double t = now();
   bool busy = !visible() || dialog_.kind != DialogKind::None || aboutUp(t) || menu_.isOpen() || intro_.up || carry_ || barPress_ ||
               barMove_ != BarMove::None || edit_.active || pressed_.kind != Hot::None || scrollDrag_ ||
@@ -415,12 +461,13 @@ void Library::warmDialogs() {
   if (!offscreen_ && GetForegroundWindow() != hwnd_) busy = true;
   // The user's hand comes first, for a few seconds: then it goes ahead all the same.
   LASTINPUTINFO last{sizeof last};
-  if (!busy && !offscreen_ && warmWaited_ < 20 && GetLastInputInfo(&last) && GetTickCount() - last.dwTime < 350) {
+  if (!busy && !offscreen_ && warmWaited_ < kMostWaits && GetLastInputInfo(&last) &&
+      GetTickCount() - last.dwTime < kInputQuietMs) {
     warmWaited_++;
     busy = true;
   }
   if (busy || !gfx_.beginFrame()) {
-    SetTimer(hwnd_, kTimerWarm, 400, nullptr);
+    SetTimer(hwnd_, kTimerWarm, kWarmRetryMs, nullptr);
     return;
   }
   Dialog dialog = std::move(dialog_);
@@ -429,13 +476,13 @@ void Library::warmDialogs() {
   const auto hovers = hovers_;
   dialog_ = {};
   gfx_.beginScene();
-  if (warm_ == 3) {
+  if (warm_ == kWarmAbout) {
     dialog_.kind = DialogKind::About;
     about_ = {};
     about_.at = t - 5;
     drawAbout(t);
   } else {
-    dialog_.kind = warm_ < 3 ? DialogKind::Settings : DialogKind::Help;
+    dialog_.kind = warm_ < kWarmAbout ? DialogKind::Settings : DialogKind::Help;
     dialog_.in.set(1);
     ajustes_ = {};
     ajustes_.page = std::min(warm_, 2);
@@ -450,7 +497,7 @@ void Library::warmDialogs() {
   layout();
   dirty_ = true;
   warmWaited_ = 0;
-  if (++warm_ < 5) SetTimer(hwnd_, kTimerWarm, 150, nullptr);
+  if (++warm_ < kWarmDialogs) SetTimer(hwnd_, kTimerWarm, kWarmNextMs, nullptr);
 }
 
 void Library::closeDialog() {
@@ -487,12 +534,15 @@ void Library::submitDialog() {
     dirty_ = true;
     return;
   }
-  const bool withPhotos = !dialog_.paths.empty();
+  const std::vector<std::wstring> photos = dialog_.paths;
   closeDialog();
+  keepKnown(photos);
   changed();
   if (created) {
-    if (withPhotos) notify(L"Ya está en «" + store().album(id)->name + L"».");
+    if (!photos.empty())
+      notify(say::with(photos.size() > 1 ? say::allInAlbum : say::nowInAlbum, store().album(id)->name));
     pick({TabKind::Album, id});
+    followTab();
   }
 }
 
@@ -506,9 +556,9 @@ UINT Library::resizeWidth() const {
 
 std::wstring Library::dialogOk() const {
   switch (dialog_.kind) {
-    case DialogKind::Delete: return L"Eliminar";
-    case DialogKind::Resize: return L"Guardar…";
-    default: return dialog_.albumId.empty() ? L"Crear" : L"Renombrar";
+    case DialogKind::Delete: return say::deleteIt();
+    case DialogKind::Resize: return say::saveMore();
+    default: return dialog_.albumId.empty() ? say::create() : say::rename();
   }
 }
 
@@ -531,7 +581,7 @@ void Library::layoutDialog() {
   if (dialog_.kind == DialogKind::Help) {
     // .modal: 420 px wide, at most the window's height less 48, scrolling inside.
     const float w = std::min(420.f, W - 48);
-    const float full = helpHeight(w - 60) + 60;
+    const float full = helpHeight() + 60;
     const float h = std::min(full, H - 48);
     dialog_.content = std::max(0.f, full - h);
     dialog_.scroll = std::min(dialog_.scroll, dialog_.content);
@@ -555,7 +605,7 @@ void Library::layoutDialog() {
     h += 32 + 22;
   } else {
     const Album* a = store().album(dialog_.albumId);
-    const std::wstring text = L"«" + (a ? a->name : L"") + L"» se va de la biblioteca. Las fotos y los videos quedan donde están.";
+    const std::wstring text = say::with(say::deleteAlbumAsk, a ? a->name : L"");
     h += textHeight(text, inner, 0) + 16;
   }
   h += 34 + 30;
@@ -564,7 +614,7 @@ void Library::layoutDialog() {
   if (dialog_.kind == DialogKind::Resize) {
     dialog_.choice.x = x;
     dialog_.choice.y += dialog_.r.y;
-    const float label = gfx_.textWidth(L"Ancho", 12, Weight::Semibold);
+    const float label = gfx_.textWidth(say::width(), 12, Weight::Semibold);
     dialog_.field.box = {std::round(x + label + 8), dialog_.r.y + fieldY, 92, 32};
   } else {
     dialog_.field.box = {x, dialog_.r.y + fieldY, inner, 32};
@@ -585,6 +635,6 @@ float Library::textHeight(const std::wstring& s, float width, float lineHeight) 
 float Library::bannerHeight() {
   if (error_.empty()) return 0;
   const RectF content = contentRect();
-  const float w = content.w - padLeft() - padRight() - (overflow_ ? 14 : 0) - 2 - 28 - 16 - 16;
+  const float w = content.w - padLeft() - padRight() - (overflow_ ? kScrollLane : 0) - 2 - 28 - 16 - 16;
   return 2 + 22 + std::max(16.f, textHeight(error_, std::max(40.f, w), 19.2f));
 }

@@ -47,6 +47,47 @@ inline const Pal kDark{
 
 inline const D2D1_COLOR_F kHeart = rgba(0xe2, 0x36, 0x6b);
 
+// The window's strips from the top: the title bar's, then the header (11 + the logo's 38 + 11), under
+// which the side bar and the photos start.
+constexpr float kTitleBar = 34;
+constexpr float kBodyTop = kTitleBar + 60;
+
+constexpr float kCaptionButton = 46;  // Minimizar, Maximizar and Cerrar, each this wide, at the title bar's right
+constexpr float kWaveReach = 120;     // the folding wave starts above the bar and ends below it
+
+// A narrow window's cards are this much lower (in the mosaic, their rows).
+constexpr float kSlimCards = 0.825f;
+constexpr float kScrollLane = 14;  // a scroll bar's lane, at the right of the photos or of the side bar
+
+// The dark tint over the library behind a dialog, Ajustes and "Acerca de Chrono".
+inline const D2D1_COLOR_F kDialogTint = rgba(5, 20, 35, .35f);
+// The danger's ink: an error's text, a refused name's field.
+inline D2D1_COLOR_F dangerInk(bool dark) { return dark ? rgba(0xff, 0xb5, 0x9c) : rgba(0xa3, 0x36, 0x1c); }
+
+// The rounded box a 1 px border is stroked along: half a pixel inside `r`, so it lies on whole pixels.
+inline D2D1_ROUNDED_RECT hairline(const RectF& r, float radius) {
+  return D2D1::RoundedRect(D2D1::RectF(r.x + .5f, r.y + .5f, r.right() - .5f, r.bottom() - .5f), radius - .5f, radius - .5f);
+}
+
+// What is drawn until the matching PopLayer shows at `opacity`, within `clip` when there is one.
+inline void pushOpacity(ID2D1DeviceContext5* dc, float opacity, ID2D1Geometry* clip = nullptr) {
+  dc->PushLayer(D2D1::LayerParameters1(D2D1::InfiniteRect(), clip, D2D1_ANTIALIAS_MODE_PER_PRIMITIVE,
+                                       D2D1::IdentityMatrix(), opacity),
+                nullptr);
+}
+
+inline float clamp01(float v) { return std::min(1.f, std::max(0.f, v)); }
+
+// A card's buttons, one under another at its top right corner: the heart, Mostrar en la carpeta and
+// Quitar (`at` 0, 1 and 2).
+inline RectF cardButton(const RectF& card, int at) { return {card.right() - 10 - 34, card.y + 10 + at * 41.f, 34, 34}; }
+
+// The thumbnails' size picked in the library ("small", "medium" or "large"), as one of three values.
+template <class T>
+T bySize(const std::wstring& size, T little, T medium, T big) {
+  return size == L"small" ? little : size == L"large" ? big : medium;
+}
+
 // CSS keyframes with one easing for the whole run.
 inline float keyframes(float p, std::initializer_list<std::pair<float, float>> frames) {
   auto prev = *frames.begin();

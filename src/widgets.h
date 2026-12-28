@@ -59,11 +59,9 @@ class PopupMenu {
   // The keys (Chrono 1's ContextMenu): ↑ ↓ Inicio Fin move, → opens a submenu, ← and Escape go
   // back, Enter and Espacio act. Returns true when it took the key; `action` gets what to run.
   bool key(Gfx& gfx, WPARAM vk, std::function<void()>& action);
-  bool keyed() const { return focusPanel_ >= 0; }
   bool animating(double t) const;
   void draw(Gfx& gfx, const MenuLook& look, double t, int hotPanel, int hotItem, int pressedPanel,
             int pressedItem);
-  const std::vector<MenuPanel>& panels() const { return panels_; }
 
  private:
   void openSub(Gfx& gfx, int panel, int item, bool keyboard);
@@ -98,6 +96,10 @@ struct FieldLook {
 // Each returns true when the field changed or took the key.
 bool fieldKey(TextField& f, WPARAM vk, HWND owner);
 bool fieldChar(TextField& f, wchar_t c);
+// The character of the key press that has just opened a field is not typed in it.
+void dropTyped(HWND hwnd);
 int fieldHit(Gfx& gfx, TextField& f, float x);
 void fieldWord(TextField& f, int at);  // a double click selects the word there
+// Windows composes text (Japanese, Chinese, Korean) in a window of its own: at the field's caret.
+void placeComposition(Gfx& gfx, const TextField& f, HWND hwnd);
 void drawField(Gfx& gfx, TextField& f, const FieldLook& look, bool focused, double t, bool invalid, bool calm);

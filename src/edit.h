@@ -12,6 +12,8 @@
 #include <utility>
 #include <vector>
 
+#include "words.h"
+
 namespace edit {
 
 constexpr double kPi = 3.14159265358979323846;
@@ -21,21 +23,24 @@ inline double jsRound(double v) { return std::floor(v + 0.5); }
 
 // Luz y color, each from -100 to 100; 0 leaves the photo as it is.
 enum Light { Brightness, Contrast, Highlights, Shadows, Temperature, Saturation, kLights };
-inline const wchar_t* const kLightNames[kLights] = {L"Brillo",  L"Contraste",   L"Luces",
-                                                    L"Sombras", L"Temperatura", L"Saturación"};
+inline constexpr say::Text kLightNames[kLights] = {say::brightness, say::contrast,    say::highlights,
+                                                   say::shadows,    say::temperature, say::saturation};
 using Lights = std::array<double, kLights>;
 
 // The effects as the editor shows them. They combine, and always apply in the renderer's order
 // (detail, then color, then the frame's finish), whatever order they were turned on.
 enum Effect { Bw, Sepia, Warm, Cool, Sharpen, Soft, Glow, Vignette, Grain, kEffects };
-inline const wchar_t* const kEffectNames[kEffects] = {L"Blanco y negro", L"Sepia",      L"Cálido",
-                                                      L"Frío",           L"Nitidez",    L"Suave",
-                                                      L"Resplandor",     L"Viñeta",     L"Grano"};
+inline constexpr say::Text kEffectNames[kEffects] = {say::blackAndWhite, say::sepia, say::warm,
+                                                      say::cool,          say::sharpness, say::soft,
+                                                      say::glow,          say::vignette,  say::grain};
 constexpr double kEffectStart = 70;  // the intensity an effect is turned on with
 
 enum class Ratio { Free, Original, Square, FourThree, Wide };
 constexpr int kRatios = 5;
-inline const wchar_t* const kRatioNames[kRatios] = {L"Libre", L"Original", L"1:1", L"4:3", L"16:9"};
+inline const wchar_t* ratioName(int ratio) {
+  const wchar_t* const names[kRatios] = {say::ratioFree(), say::ratioOriginal(), L"1:1", L"4:3", L"16:9"};
+  return names[ratio];
+}
 
 // The crop, in fractions of the frame: the photo turned and straightened.
 struct Crop {
@@ -120,16 +125,27 @@ inline Affine compose(const Affine& first, const Affine& then) {
           then.b * first.e + then.d * first.f + then.f};
 }
 
+// The crop's top left in the frame. With no straightening it is a whole pixel, as the size is
+// (outputSize), so that each pixel of the crop is one of the photo's and not a mix of two.
+inline std::pair<double, double> cropOrigin(const Edit& e, double width, double height) {
+  const Size frame = frameSize(width, height, e.turn), out = outputSize(e, width, height);
+  const double x = e.crop.x * frame.w, y = e.crop.y * frame.h;
+  if (e.straighten != 0) return {x, y};
+  // (rounded apart, the place and the size may add up to a pixel more than there is)
+  return {std::clamp(jsRound(x), 0.0, frame.w - out.w), std::clamp(jsRound(y), 0.0, frame.h - out.h)};
+}
+
 // Where each point of the edited photo comes from in the original: from the edited photo's pixels
 // (0 to its full width and height) to the original's, as it shows upright.
 inline Affine sourceMap(const Edit& edit, double width, double height) {
   const Size frame = frameSize(width, height, edit.turn);
+  const auto [left, top] = cropOrigin(edit, width, height);
   const double s = straightenScale(frame.w, frame.h, edit.straighten);
   const double a = edit.straighten * kPi / 180;
   const double cos = std::cos(a) / s, sin = std::sin(a) / s;
   // Into the frame, then about its middle: undo the straightening (it turned the photo clockwise
   // by `a` and grew it by `s`).
-  Affine map{1, 0, 0, 1, edit.crop.x * frame.w - frame.w / 2, edit.crop.y * frame.h - frame.h / 2};
+  Affine map{1, 0, 0, 1, left - frame.w / 2, top - frame.h / 2};
   map = compose(map, {cos, -sin, sin, cos, frame.w / 2, frame.h / 2});
   // Then undo the quarter turns, from the turned photo to the original.
   const Affine turns[4] = {{1, 0, 0, 1, 0, 0}, {0, -1, 1, 0, 0, height}, {-1, 0, 0, -1, width, height},
@@ -157,17 +173,14 @@ inline Crop clampCrop(const Crop& c) {
 
 // The crop with the ratio's shape, as large as fits in the whole frame, around the current crop's
 // middle as far as the frame lets it. So picking one ratio after another never shrinks the crop.
-// `wanted`: width over height, or 0 for any shape.
-inline Crop shapeCropTo(const Crop& crop, double wanted, double frameWidth, double frameHeight) {
+inline Crop shapeCrop(const Crop& crop, Ratio ratio, double frameWidth, double frameHeight) {
+  const double wanted = aspect(ratio, frameWidth, frameHeight);
   if (!wanted) return crop;
   // In fractions of the frame: width / height = wanted · frameHeight / frameWidth.
   const double r = wanted * frameHeight / frameWidth;
   const double w = std::min(1.0, r), h = w / r;
   const double cx = crop.x + crop.w / 2, cy = crop.y + crop.h / 2;
   return clampCrop({cx - w / 2, cy - h / 2, w, h});
-}
-inline Crop shapeCrop(const Crop& crop, Ratio ratio, double frameWidth, double frameHeight) {
-  return shapeCropTo(crop, aspect(ratio, frameWidth, frameHeight), frameWidth, frameHeight);
 }
 
 // Which part of the crop frame is being dragged: the sides it takes along (two for a corner), or
@@ -176,37 +189,33 @@ enum Handle { Move = 0, North = 1, South = 2, East = 4, West = 8 };
 
 // The crop after dragging a handle by (dx, dy), in fractions of the frame, keeping the ratio's
 // shape and staying inside the frame.
-// `wanted`: width over height, or 0 for any shape.
-inline Crop dragCropTo(const Crop& start, int handle, double dx, double dy, double wanted, double frameWidth,
-                       double frameHeight) {
+inline Crop dragCrop(const Crop& start, int handle, double dx, double dy, Ratio ratio, double frameWidth,
+                     double frameHeight) {
+  const double wanted = aspect(ratio, frameWidth, frameHeight);
   if (handle == Move) return clampCrop({start.x + dx, start.y + dy, start.w, start.h});
-  const bool n = handle & North, s = handle & South, e = handle & East, w_ = handle & West;
+  const bool north = handle & North, south = handle & South, east = handle & East, west = handle & West;
   double left = start.x, top = start.y, right = start.x + start.w, bottom = start.y + start.h;
-  if (w_) left = std::min(std::max(0.0, left + dx), right - kCropMin);
-  if (e) right = std::max(std::min(1.0, right + dx), left + kCropMin);
-  if (n) top = std::min(std::max(0.0, top + dy), bottom - kCropMin);
-  if (s) bottom = std::max(std::min(1.0, bottom + dy), top + kCropMin);
+  if (west) left = std::min(std::max(0.0, left + dx), right - kCropMin);
+  if (east) right = std::max(std::min(1.0, right + dx), left + kCropMin);
+  if (north) top = std::min(std::max(0.0, top + dy), bottom - kCropMin);
+  if (south) bottom = std::max(std::min(1.0, bottom + dy), top + kCropMin);
   if (!wanted) return {left, top, right - left, bottom - top};
   const double r = wanted * frameHeight / frameWidth;
   // The side that was not dragged stays put; a corner follows the larger of its two moves.
   double w = right - left, h = bottom - top;
-  if (!e && !w_) w = h * r;
-  else if (!n && !s) h = w / r;
+  if (!east && !west) w = h * r;
+  else if (!north && !south) h = w / r;
   else if (std::fabs(w - start.w) >= std::fabs(h * r - start.w)) h = w / r;
   else w = h * r;
   // Then shrink to what fits from the corner (or side) that stays.
-  const double ax = w_ ? start.x + start.w : e ? start.x : start.x + start.w / 2;
-  const double ay = n ? start.y + start.h : s ? start.y : start.y + start.h / 2;
-  const double roomX = w_ ? ax : e ? 1 - ax : 2 * std::min(ax, 1 - ax);
-  const double roomY = n ? ay : s ? 1 - ay : 2 * std::min(ay, 1 - ay);
+  const double ax = west ? start.x + start.w : east ? start.x : start.x + start.w / 2;
+  const double ay = north ? start.y + start.h : south ? start.y : start.y + start.h / 2;
+  const double roomX = west ? ax : east ? 1 - ax : 2 * std::min(ax, 1 - ax);
+  const double roomY = north ? ay : south ? 1 - ay : 2 * std::min(ay, 1 - ay);
   const double fit = std::min({1.0, roomX / w, roomY / h});
   w *= fit;
   h *= fit;
-  return {w_ ? ax - w : e ? ax : ax - w / 2, n ? ay - h : s ? ay : ay - h / 2, w, h};
-}
-inline Crop dragCrop(const Crop& start, int handle, double dx, double dy, Ratio ratio, double frameWidth,
-                     double frameHeight) {
-  return dragCropTo(start, handle, dx, dy, aspect(ratio, frameWidth, frameHeight), frameWidth, frameHeight);
+  return {west ? ax - w : east ? ax : ax - w / 2, north ? ay - h : south ? ay : ay - h / 2, w, h};
 }
 
 // The edit after a quarter turn (1 clockwise, -1 counterclockwise): the crop turns with it.
@@ -217,7 +226,10 @@ inline Edit turnEdit(Edit e, int direction) {
   return e;
 }
 
+// An sRGB level (0 to 1) in linear light.
 inline double toLinear(double v) { return v <= 0.04045 ? v / 12.92 : std::pow((v + 0.055) / 1.055, 2.4); }
+
+constexpr double kBrightnessStops = 1.2;  // Brillo at 100, as edit.hlsl applies it
 
 // "Automático", like Picasa's "Voy a tener suerte": the values of Luz y color that bring a photo to
 // a middle brightness, a full range of tones and neutral colors. Reads the straight BGRA pixels of a
@@ -247,12 +259,12 @@ inline Lights automatic(const uint8_t* bgra, size_t pixels) {
     for (int v = int(jsRound(from * 255)); v <= int(jsRound(to * 255)); v++) n += levels[v];
     return n / count;
   };
-  auto clamp = [](double v, double limit) { return jsRound(std::max(-limit, std::min(limit, v)) * 100); };
+  auto toSlider = [](double v, double limit) { return jsRound(std::max(-limit, std::min(limit, v)) * 100); };
   const double low = level(0.01), high = level(0.99), middle = std::max(level(0.5), 0.02);
-  // Brightness is exposure, 1.2 stops at 100 (edit.hlsl); a middle tone already between 0.35 and
-  // 0.66 is left alone (a snowy or a night photo is bright or dark on purpose).
+  // Brightness is exposure; a middle tone already between 0.35 and 0.66 is left alone (a snowy or a
+  // night photo is bright or dark on purpose).
   const double target = std::min(std::max(middle, 0.35), 0.66);
-  const double brightness = std::log2(toLinear(target) / toLinear(middle)) / 1.2;
+  const double brightness = std::log2(toLinear(target) / toLinear(middle)) / kBrightnessStops;
   const double contrast = (0.85 - (high - low)) * 1.4;
   const double shadows = share(0, 0.1) > 0.2 ? 0.3 : low > 0.08 ? -0.25 : 0;
   const double highlights = share(0.92, 1) > 0.1 ? -0.3 : 0;
@@ -260,16 +272,17 @@ inline Lights automatic(const uint8_t* bgra, size_t pixels) {
   const double temperature = (b - r) / std::max(r + b, 1e-6) * 2.5;
   const double saturation = chroma / count < 0.12 ? 0.15 : 0.05;
   Lights out{};
-  out[Brightness] = clamp(brightness, 0.45);
-  out[Contrast] = clamp(std::max(0.0, contrast), 0.5);
-  out[Highlights] = clamp(highlights, 0.5);
-  out[Shadows] = clamp(shadows, 0.5);
-  out[Temperature] = clamp(temperature, 0.5);
-  out[Saturation] = clamp(saturation, 0.3);
+  out[Brightness] = toSlider(brightness, 0.45);
+  out[Contrast] = toSlider(std::max(0.0, contrast), 0.5);
+  out[Highlights] = toSlider(highlights, 0.5);
+  out[Shadows] = toSlider(shadows, 0.5);
+  out[Temperature] = toSlider(temperature, 0.5);
+  out[Saturation] = toSlider(saturation, 0.3);
   return out;
 }
 
 // Deshacer and Rehacer: each change the user made, up to a hundred back.
+constexpr size_t kHistoryDepth = 100;
 class History {
  public:
   explicit History(Edit start = {}) : now_(std::move(start)) {}
@@ -278,7 +291,7 @@ class History {
   void push(const Edit& next) {
     if (next == now_) return;
     back_.push_back(std::move(now_));
-    if (back_.size() > 100) back_.erase(back_.begin());
+    if (back_.size() > kHistoryDepth) back_.erase(back_.begin());
     ahead_.clear();
     now_ = next;
   }

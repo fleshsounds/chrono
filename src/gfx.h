@@ -6,14 +6,11 @@
 #include "common.h"
 
 #include <map>
-#include <unordered_map>
+#include <tuple>
 
 // A rounded rectangle; a circle when radius is half its (square) size.
 struct Shape {
   float w = 0, h = 0, r = 0;
-  bool operator<(const Shape& o) const {
-    return std::tie(w, h, r) < std::tie(o.w, o.h, o.r);
-  }
 };
 
 // A CSS box-shadow: offset, blur radius (σ is half of it, as in CSS), spread and color.
@@ -65,15 +62,20 @@ class Gfx {
   void dropFrame();  // ends a frame that is not to show
   void finish();  // waits for the card to have drawn everything (to measure it)
   static inline bool unpaced = false;  // (CHRONO2_BENCH: frames never wait for the screen)
+  static inline bool noCard = false;   // (CHRONO2_DRIVER=warp in a test: as on a PC with no graphics card)
+  uint64_t videoMemory() const;        // what Chrono has taken of the card's, in bytes (to measure it)
   bool lost() const { return lost_; }
-  // Test mode: the next frame is also saved as a PNG, over a plain gray in place of the desktop.
-  // Saves the next frame, over the shots' plain gray, or with its alpha (to lay windows together).
+  // The lost device made again. False while the card does not answer: then it is tried again only
+  // after a while (msUntilRestart), however often it is asked for.
+  bool restart();
+  DWORD msUntilRestart() const;  // 0 once its turn has come
+  // Test mode: saves the next frame as a PNG, over the shots' plain gray in place of the desktop, or
+  // with its alpha (to lay windows together).
   bool capturing() const { return !capture_.empty(); }
   void captureNext(const std::wstring& path, bool alpha = false) { capture_ = path, captureAlpha_ = alpha; }
 
   ID2D1DeviceContext5* dc() const { return dc_.Get(); }
   ID2D1Factory6* factory() const { return factory_.Get(); }
-  IDWriteFactory6* dwrite() const { return dwrite_.Get(); }
   // The card this window draws with, and a texture shared by another device on it (a video's frame,
   // which has no transparency, or a photo).
   LUID adapter() const;
@@ -119,10 +121,15 @@ class Gfx {
   // A soft rectangle shadow of any size (nine-slice of a cached blurred square).
   void rectShadow(const RectF& r, float blur, D2D1_COLOR_F color, float opacity = 1);
   void draw(const Baked& b, float x, float y, float opacity = 1);
+  // Where to draw a bitmap that stands still so its pixels fall on the screen's: `at` (an x or a y),
+  // moved by less than a pixel.
+  float onPixel(const Baked& b, float at) const;
   void clearCaches();
 
+  // A width no text reaches: one line, never wrapped.
+  static constexpr float kNoWrap = 100000;
   ComPtr<IDWriteTextLayout> layout(const std::wstring& s, float size, Weight weight,
-                                   float maxWidth = 100000, bool tabular = false,
+                                   float maxWidth = kNoWrap, bool tabular = false,
                                    DWRITE_TEXT_ALIGNMENT align = DWRITE_TEXT_ALIGNMENT_LEADING,
                                    float lineHeight = 0);
   float textWidth(const std::wstring& s, float size, Weight weight, bool tabular = false);
@@ -132,14 +139,28 @@ class Gfx {
     float width = 0, height = 0;
     int lines = 0;
   };
-  TextSize measure(const std::wstring& s, float size, Weight weight, float maxWidth = 100000, float lineHeight = 0);
+  TextSize measure(const std::wstring& s, float size, Weight weight, float maxWidth = kNoWrap, float lineHeight = 0);
 
   ComPtr<ID2D1Bitmap1> newBitmap(UINT w, UINT h, bool target, const void* data = nullptr,
                                  UINT stride = 0);
 
  private:
+  // The swap chain's buffers, and the backdrop's size as a fraction of the window's (1 / this).
+  static constexpr UINT kSwapBuffers = 2;
+  static constexpr UINT kBackdropShrink = 4;
+
   bool createDevice();
+  ComPtr<ID3D11Device> makeCard() const;
+  void releaseDevice();
+  bool createSwapChain(IDXGIDevice* dxgi);
+  bool createContext(IDXGIDevice* dxgi);
+  void findFonts();
+  bool createComposition(IDXGIDevice* dxgi);
+  void createBackdropEffects();
   void createTargets();
+  bool layOut(bool strip);
+  bool present(bool part, bool wait);
+  Baked dropShadow(const Baked& glyphs, float w, float h, float pad);
   ComPtr<ID2D1GradientStopCollection> stops(std::initializer_list<GradientStop> list, float opacity);
   ComPtr<IDWriteTextFormat> format(float size, Weight weight);
   void dropText();
@@ -148,12 +169,14 @@ class Gfx {
   UINT width_ = 1, height_ = 1;
   float dpi_ = 96;
   bool lost_ = false;
+  double lostSince_ = 0, retryAt_ = 0;  // when restart() was first asked for, and when it tries again
   bool part_ = false;  // this frame draws only `changed_`
   RECT changed_{};     // in pixels
-  int stale_ = 2;      // how many of the swap chain's buffers still lack the last whole frame
+  UINT stale_ = kSwapBuffers;  // how many of the swap chain's buffers still lack the last whole frame
   std::wstring capture_;
   bool captureAlpha_ = false;
   void save(const std::wstring& path);
+  std::vector<BYTE> shotPixels(const D2D1_MAPPED_RECT& map) const;
 
   ComPtr<ID3D11Device> d3d_;
   ComPtr<IDXGISwapChain1> swap_;

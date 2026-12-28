@@ -6,18 +6,24 @@ namespace {
 // the window's own frames get through.
 constexpr UINT kPiece = 4u << 20, kPieceAhead = 1u << 20;  // bytes
 constexpr UINT kBand = 256, kBandAhead = 64;               // rows of a smaller copy
+// A still photo's smaller copies, each half the one before, go down to this longer side.
+constexpr UINT kSmallestCopy = 1024;
+// The graphics card's priority for a photo read ahead of time (the lowest there is).
+constexpr int kAheadPriority = -7;
+// How long the card may take over one piece before the photo is given up (ms).
+constexpr DWORD kPieceTimeout = 5000;
 
 // A millisecond, whatever Windows' clock ticks at (Sleep(1) may take sixteen).
 void nap() {
   struct Timer {
-    HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, 0x00000002 /* high resolution */, TIMER_ALL_ACCESS);
+    HANDLE h = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS);
     ~Timer() {
       if (h) CloseHandle(h);
     }
   };
   thread_local Timer timer;
   LARGE_INTEGER due;
-  due.QuadPart = -10000;
+  due.QuadPart = -10000;  // a millisecond from now, in 100 ns
   if (timer.h && SetWaitableTimer(timer.h, &due, 0, nullptr, nullptr, FALSE)) WaitForSingleObject(timer.h, 100);
   else Sleep(1);
 }
@@ -87,7 +93,7 @@ struct PhotoCard::Run {
 // (With the lock.) False when the card was reset since the photo began: what it made is gone.
 bool PhotoCard::turn(const Run& run) {
   if (made_ != run.device) return false;
-  const int priority = run.slow ? -7 : 0;
+  const int priority = run.slow ? kAheadPriority : 0;
   if (priority != priority_) dxgi_->SetGPUThreadPriority(priority);
   priority_ = priority;
   return true;
@@ -113,7 +119,7 @@ bool PhotoCard::make(const Run& run, UINT w, UINT h, CardLevel& out) {
 // (With the lock.) Until the card has done what it was given.
 bool PhotoCard::wait() {
   ResetEvent(done_);
-  return SUCCEEDED(dxgi_->EnqueueSetEvent(done_)) && WaitForSingleObject(done_, 5000) == WAIT_OBJECT_0 &&
+  return SUCCEEDED(dxgi_->EnqueueSetEvent(done_)) && WaitForSingleObject(done_, kPieceTimeout) == WAIT_OBJECT_0 &&
          device_->GetDeviceRemovedReason() == S_OK;
 }
 
@@ -161,7 +167,7 @@ bool PhotoCard::halve(Run& run, const CardLevel& from, const CardLevel& to) {
     dc_->BeginDraw();
     dc_->PushAxisAlignedClip(D2D1::RectF(0, float(y), float(to.w), float(std::min(to.h, y + band))),
                              D2D1_ANTIALIAS_MODE_ALIASED);
-    dc_->Clear(D2D1::ColorF(0, 0, 0, 0));
+    dc_->Clear(kClear);
     dc_->DrawBitmap(source.Get(), D2D1::RectF(0, 0, float(to.w), float(to.h)), 1,
                     D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC);
     dc_->PopAxisAlignedClip();
@@ -198,8 +204,8 @@ bool PhotoCard::take(Decoded& d, const std::function<bool()>& ahead, const std::
     auto& levels = card.emplace_back(1);
     if (!make(run, d.width, d.height, levels[0]) || !fill(run, levels[0], pixels)) return false;
     // Smaller copies of a still photo, so it stays smooth while it zooms and moves.
-    if (d.frames.size() > 1 || d.preview) continue;
-    for (UINT w = d.width, h = d.height; std::max(w, h) > 1024;) {
+    if (d.frames.size() > 1 || d.preview || d.streamed) continue;
+    for (UINT w = d.width, h = d.height; std::max(w, h) > kSmallestCopy;) {
       w = std::max<UINT>(1, w / 2);
       h = std::max<UINT>(1, h / 2);
       CardLevel next;

@@ -13,10 +13,13 @@ namespace {
 const wchar_t* const kSystem[] = {IDC_ARROW, IDC_HAND, IDC_SIZEALL, IDC_SIZEALL, IDC_IBEAM, IDC_WAIT,
                                   IDC_SIZENS, IDC_SIZEWE, IDC_SIZENWSE, IDC_SIZENESW, IDC_SIZEALL};
 
+// The pointer's size at 100 %, in pixels, as Windows' own.
+constexpr float kWindowsPointer = 32;
+
 // A PNG of the exe as straight BGRA.
-bool picture(int id, UINT& side, std::vector<uint8_t>& pixels) {
+bool resourcePixels(int id, UINT& side, std::vector<uint8_t>& pixels) {
   HMODULE module = GetModuleHandleW(nullptr);
-  HRSRC res = FindResourceW(module, MAKEINTRESOURCEW(id), MAKEINTRESOURCEW(10) /* RT_RCDATA */);
+  HRSRC res = FindResourceW(module, MAKEINTRESOURCEW(id), RT_RCDATA);
   HGLOBAL data = res ? LoadResource(module, res) : nullptr;
   void* bytes = data ? LockResource(data) : nullptr;
   IWICImagingFactory* wic = wicFactory();
@@ -39,11 +42,11 @@ bool picture(int id, UINT& side, std::vector<uint8_t>& pixels) {
 }
 
 // `frame`: of the wait as it turns, or -1 for a pointer that stands still.
-HCURSOR make(Pointer pointer, int at, int frame) {
+HCURSOR makeCursor(Pointer pointer, int at, int frame) {
   const auto& art = kPointers[int(pointer)];
   UINT side = 0;
   std::vector<uint8_t> pixels;
-  if (!picture(frame < 0 ? art.ids[at] : kWaitFrames[frame][at], side, pixels)) return nullptr;
+  if (!resourcePixels(frame < 0 ? art.ids[at] : kWaitFrames[frame][at], side, pixels)) return nullptr;
   BITMAPV5HEADER bi{};
   bi.bV5Size = sizeof bi;
   bi.bV5Width = LONG(side);
@@ -73,13 +76,30 @@ HCURSOR make(Pointer pointer, int at, int frame) {
 
 HCURSOR pointerAt(Pointer pointer, UINT dpi, int frame = -1) {
   static std::map<std::tuple<int, int, int>, HCURSOR> made;
-  const float want = GetSystemMetricsForDpi(SM_CXCURSOR, dpi) / 32.f;
+  const float want = GetSystemMetricsForDpi(SM_CXCURSOR, dpi) / kWindowsPointer;
   int at = 0;
   for (int i = 1; i < int(std::size(kPointerScales)); i++)
     if (std::fabs(kPointerScales[i] - want) < std::fabs(kPointerScales[at] - want)) at = i;
   const auto [it, fresh] = made.try_emplace({int(pointer), at, frame}, nullptr);
-  if (fresh) it->second = make(pointer, at, frame);
+  if (fresh) it->second = makeCursor(pointer, at, frame);
   return it->second ? it->second : LoadCursorW(nullptr, kSystem[int(pointer)]);
+}
+
+// The sheet of checkPointers, as a PNG.
+bool savePng(const std::wstring& png, const void* bits, int w, int h) {
+  IWICImagingFactory* wic = wicFactory();
+  ComPtr<IWICStream> stream;
+  ComPtr<IWICBitmapEncoder> encoder;
+  ComPtr<IWICBitmapFrameEncode> frame;
+  WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
+  return wic && SUCCEEDED(wic->CreateStream(&stream)) &&
+         SUCCEEDED(stream->InitializeFromFilename(png.c_str(), GENERIC_WRITE)) &&
+         SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
+         SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
+         SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
+         SUCCEEDED(frame->SetSize(w, h)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
+         SUCCEEDED(frame->WritePixels(h, w * 4, w * h * 4, static_cast<BYTE*>(const_cast<void*>(bits)))) &&
+         SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
 }
 
 }  // namespace
@@ -134,19 +154,7 @@ int checkPointers(const std::wstring& png) {
       DeleteObject(info.hbmMask);
     }
   for (int i = 0; i < W * H; i++) px[i] |= 0xff000000;
-  IWICImagingFactory* wic = wicFactory();
-  ComPtr<IWICStream> stream;
-  ComPtr<IWICBitmapEncoder> encoder;
-  ComPtr<IWICBitmapFrameEncode> frame;
-  WICPixelFormatGUID format = GUID_WICPixelFormat32bppBGRA;
-  const bool saved = wic && SUCCEEDED(wic->CreateStream(&stream)) &&
-                     SUCCEEDED(stream->InitializeFromFilename(png.c_str(), GENERIC_WRITE)) &&
-                     SUCCEEDED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &encoder)) &&
-                     SUCCEEDED(encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache)) &&
-                     SUCCEEDED(encoder->CreateNewFrame(&frame, nullptr)) && SUCCEEDED(frame->Initialize(nullptr)) &&
-                     SUCCEEDED(frame->SetSize(W, H)) && SUCCEEDED(frame->SetPixelFormat(&format)) &&
-                     SUCCEEDED(frame->WritePixels(H, W * 4, W * H * 4, static_cast<BYTE*>(bits))) &&
-                     SUCCEEDED(frame->Commit()) && SUCCEEDED(encoder->Commit());
+  const bool saved = savePng(png, bits, W, H);
   DeleteDC(dc);
   DeleteObject(sheet);
   return saved ? failed : 1;

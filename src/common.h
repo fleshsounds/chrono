@@ -14,12 +14,16 @@
 #include <wrl/client.h>
 
 #include <algorithm>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <string>
+#include <thread>
 #include <vector>
+
+#include "words.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -59,15 +63,29 @@ struct ScreenCard {
   bool valid() const { return box.w >= 8 && box.h >= 8; }
 };
 
-// Spanish (Argentina) numbers, as Chrono 1 formats them with es-AR: 12.345.
+// A number with its thousands apart: 12,345 (12.345 in Spanish, as in Chrono 1).
 inline std::wstring thousands(uint64_t n) {
   std::wstring s = std::to_wstring(n);
-  for (int i = int(s.size()) - 3; i > 0; i -= 3) s.insert(size_t(i), L".");
+  for (int i = int(s.size()) - 3; i > 0; i -= 3) s.insert(size_t(i), say::thousandsMark());
   return s;
 }
 
+// A file's size: KB, or MB and GB with one decimal.
+inline std::wstring formatSize(uint64_t bytes) {
+  constexpr double kKB = 1024, kMB = 1024 * kKB, kGB = 1024 * kMB;
+  if (bytes < kMB) return std::to_wstring(std::llround(bytes / kKB)) + L" KB";
+  wchar_t buf[32];
+  if (bytes < kGB) swprintf_s(buf, L"%.1f MB", bytes / kMB);
+  else swprintf_s(buf, L"%.1f GB", bytes / kGB);
+  std::wstring s = buf;
+  s.replace(s.find(L'.'), 1, say::decimalMark());
+  return s;
+}
+
+// (With Windows' own table: the C library's only knows A to Z, not Ñ or Á.)
 inline std::wstring lower(std::wstring s) {
-  for (auto& c : s) c = (wchar_t)towlower(c);
+  const int n = int(s.size());
+  if (n) LCMapStringEx(LOCALE_NAME_INVARIANT, LCMAP_LOWERCASE, s.data(), n, s.data(), n, nullptr, nullptr, 0);
   return s;
 }
 
@@ -90,6 +108,49 @@ inline std::wstring copiedPath(LPARAM lp, ULONG_PTR& kind) {
 }
 // Where those requests go (set by the app; the test mode leaves it empty).
 inline std::function<void(ULONG_PTR kind, const std::wstring& path)> gRequest;
+
+// Ctrl by itself: AltGr, which writes letters of its own on many keyboards, comes as Ctrl and Alt together.
+inline bool ctrlDown() { return GetKeyState(VK_CONTROL) < 0 && GetKeyState(VK_MENU) >= 0; }
+
+// The messages of a kind left for a window that goes, with what each carries.
+template <class T>
+void dropPosted(HWND hwnd, UINT kind) {
+  MSG msg;
+  while (PeekMessageW(&msg, hwnd, kind, kind, PM_REMOVE)) {
+    if (msg.message == WM_QUIT) {  // (it comes whatever is asked for)
+      PostQuitMessage(int(msg.wParam));
+      return;
+    }
+    delete reinterpret_cast<T*>(msg.lParam);
+  }
+}
+
+// FNV-1a of a text: the names of the cache's files, and the shapes' keys.
+inline uint64_t fnv1a(const std::wstring& s) {
+  uint64_t h = 1469598103934665603ull;
+  for (wchar_t c : s) {
+    h ^= uint16_t(c);
+    h *= 1099511628211ull;
+  }
+  return h;
+}
+
+// How many processors Chrono may use: the PC's, or those it was given (a test's weak PC).
+inline unsigned processorCount() {
+  DWORD_PTR own = 0, all = 0;
+  return GetProcessAffinityMask(GetCurrentProcess(), &own, &all) && own ? unsigned(std::popcount(own))
+                                                                        : std::thread::hardware_concurrency();
+}
+
+// The CRC-32 a PNG's chunks end with.
+inline uint32_t crc32(const uint8_t* data, size_t size) {
+  uint32_t crc = ~0u;
+  for (size_t i = 0; i < size; i++) {
+    crc ^= data[i];
+    for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0);
+  }
+  return ~crc;
+}
 
 // UTF-8 <-> UTF-16.
 std::wstring widen(const std::string& s);

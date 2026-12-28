@@ -7,7 +7,6 @@
 
 #include "anim.h"
 
-#include "actions.h"
 #include "image.h"
 #include "mpv.h"
 #include "settings.h"
@@ -24,10 +23,10 @@
 
 namespace {
 
-const wchar_t* kDamaged = L"No se pudo reproducir este video. Puede estar dañado.";
-const wchar_t* kNoEngine = L"No se pudo iniciar el motor de video.";
 
 constexpr int kSlots = 4;  // the last frame, the one the window draws, the one before it, and a free one
+constexpr UINT kFirstW = 64, kFirstH = 36;  // the frames' size until the window says
+constexpr uint32_t kOpaque = 0xFF000000;    // a pixel's alpha, whole
 
 std::atomic<int> gCores{0};
 
@@ -42,11 +41,12 @@ struct VideoCore {
   HANDLE wake = CreateEventW(nullptr, FALSE, FALSE, nullptr);
   std::atomic<bool> quit{false}, told{false}, frameTold{false};
   std::atomic<mpv::Handle*> mpv{nullptr};  // null until it is ready
+  bool watched = false;                    // the window follows mpv's properties (Player::watch)
   std::atomic<bool> failed{false};
 
   std::mutex mutex;
   // What the window asks for: the frames' size, and the number of the redraw it waits for.
-  UINT wantW = 64, wantH = 36;
+  UINT wantW = kFirstW, wantH = kFirstH;
   uint64_t redraw = 0;
   // The frames: shared textures, or pixels.
   struct Slot {
@@ -71,6 +71,10 @@ struct VideoCore {
   ~VideoCore() { CloseHandle(wake); }
   void tell() {
     if (!told.exchange(true)) PostMessageW(hwnd, WM_APP_MPV, 0, 0);
+  }
+  void fail() {
+    failed = true;
+    tell();
   }
   void tellFrame() {
     if (!frameTold.exchange(true)) PostMessageW(hwnd, WM_APP_FRAME, 0, 0);
@@ -132,6 +136,7 @@ struct Gl {
   DeleteFramebuffers deleteFramebuffers = nullptr;
 
   bool start(LUID adapter) {
+    if (Gfx::noCard) return false;
     WNDCLASSW wc{};
     wc.style = CS_OWNDC;
     wc.lpfnWndProc = DefWindowProcW;
@@ -180,7 +185,7 @@ struct Gl {
     D3D11_QUERY_DESC q{D3D11_QUERY_EVENT, 0};
     device->CreateQuery(&q, &fence);
     interop = dxOpen(device.Get());
-    return interop && fence && resize(64, 36);
+    return interop && fence && resize(kFirstW, kFirstH);
   }
 
   void drop() {
@@ -219,6 +224,20 @@ struct Gl {
     return true;
   }
 
+  // The texture at w × h, for mpv to draw into. False when it can't be had (the card was reset).
+  bool lockFor(UINT nw, UINT nh) { return resize(nw, nh) && dxLock(interop, 1, &object); }
+
+  // With the texture locked: mpv draws its frame into it, and lets it go. mpv's answer (negative,
+  // nothing drawn).
+  int render(mpv::RenderContext* mpvContext, int block) {
+    mpv::GlFbo target{int(fbo), int(w), int(h), int(kRgba8)};
+    mpv::RenderParam params[] = {{mpv::kRenderGlFbo, &target}, {mpv::kRenderBlockForTime, &block}, {mpv::kRenderEnd, nullptr}};
+    const int done = mpv::api()->render_context_render(mpvContext, params);
+    glFlush();
+    dxUnlock(interop, 1, &object);
+    return done;
+  }
+
   void end() {
     if (context) {
       if (interop) {
@@ -235,6 +254,8 @@ struct Gl {
     *this = {};
   }
 };
+
+constexpr double kCopyWait = 1;  // seconds the card may take to finish a copy
 
 // Copies the frame just drawn into a free shared texture and, once the card has finished it, makes
 // it the last one.
@@ -269,7 +290,7 @@ bool publish(VideoCore& core, Gl& gl, uint64_t redraw) {
   gl.immediate->Flush();
   const double start = now();
   while (gl.immediate->GetData(gl.fence.Get(), nullptr, 0, 0) == S_FALSE) {
-    if (now() - start > 1) return false;
+    if (now() - start > kCopyWait) return false;
     Sleep(0);
   }
   if (gl.device->GetDeviceRemovedReason() != S_OK) return false;
@@ -280,8 +301,38 @@ bool publish(VideoCore& core, Gl& gl, uint64_t redraw) {
   return true;
 }
 
+// mpv's drawing in memory leaves out the turn a file asks for (a phone's video), which its drawing
+// with OpenGL makes: it is drawn lying down and turned here. Gives back w × h pixels, packed.
 bool drawInMemory(mpv::RenderContext* context, int turn, UINT w, UINT h, int block, std::vector<uint8_t>& raw,
-                  std::vector<uint32_t>& out);
+                  std::vector<uint32_t>& out) {
+  const UINT dw = turned(turn) ? h : w, dh = turned(turn) ? w : h;
+  constexpr size_t kAlign = 64;  // mpv's rows start at multiples of it
+  size_t stride = (size_t(dw) * 4 + kAlign - 1) & ~(kAlign - 1);
+  raw.resize(stride * dh + kAlign);
+  uint8_t* start = raw.data() + (kAlign - reinterpret_cast<uintptr_t>(raw.data()) % kAlign) % kAlign;
+  int size[2] = {int(dw), int(dh)};
+  mpv::RenderParam params[] = {{mpv::kRenderSwSize, size},         {mpv::kRenderSwFormat, (void*)"bgr0"},
+                               {mpv::kRenderSwStride, &stride},    {mpv::kRenderSwPointer, start},
+                               {mpv::kRenderBlockForTime, &block}, {mpv::kRenderEnd, nullptr}};
+  if (mpv::api()->render_context_render(context, params) < 0) return false;
+  out.resize(size_t(w) * h);
+  for (UINT y = 0; y < dh; y++) {
+    const uint32_t* row = reinterpret_cast<const uint32_t*>(start + y * stride);
+    switch (turn) {
+      case 90:
+        for (UINT x = 0; x < dw; x++) out[size_t(x) * w + (w - 1 - y)] = row[x];
+        break;
+      case 180:
+        for (UINT x = 0; x < dw; x++) out[size_t(h - 1 - y) * w + (w - 1 - x)] = row[x];
+        break;
+      case 270:
+        for (UINT x = 0; x < dw; x++) out[size_t(h - 1 - x) * w + y] = row[x];
+        break;
+      default: memcpy(out.data() + size_t(y) * w, row, size_t(w) * 4);
+    }
+  }
+  return true;
+}
 
 // The picture turned clockwise by `turn` (0, 90, 180 or 270), w × h once turned.
 std::vector<uint32_t> turnedBy(const std::vector<uint32_t>& from, int turn, UINT w, UINT h) {
@@ -295,6 +346,27 @@ std::vector<uint32_t> turnedBy(const std::vector<uint32_t>& from, int turn, UINT
       out[size_t(y) * w + x] = from[at];
     }
   return out;
+}
+
+// mpv's frame drawn on the card at w × h, and read back.
+bool readFromCard(Gl& gl, mpv::RenderContext* context, UINT w, UINT h, std::vector<uint32_t>& pixels) {
+  if (!gl.lockFor(w, h)) return false;
+  const int done = gl.render(context, 0);
+  D3D11_TEXTURE2D_DESC d{};
+  gl.texture->GetDesc(&d);
+  d.Usage = D3D11_USAGE_STAGING;
+  d.BindFlags = 0;
+  d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
+  ComPtr<ID3D11Texture2D> copy;
+  D3D11_MAPPED_SUBRESOURCE map{};
+  if (done < 0 || FAILED(gl.device->CreateTexture2D(&d, nullptr, &copy))) return false;
+  gl.immediate->CopyResource(copy.Get(), gl.texture.Get());
+  if (FAILED(gl.immediate->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
+  pixels.resize(size_t(w) * h);
+  for (UINT y = 0; y < h; y++)
+    memcpy(&pixels[size_t(y) * w], static_cast<const uint8_t*>(map.pData) + size_t(y) * map.RowPitch, size_t(w) * 4);
+  gl.immediate->Unmap(copy.Get(), 0);
+  return true;
 }
 
 // The frame mpv has now, at the video's own size: what it draws on the card, read back.
@@ -311,32 +383,12 @@ bool readFrame(VideoCore& core, Gl& gl, mpv::RenderContext* context, Frame& out)
   if (core.software) {
     std::vector<uint8_t> raw;
     if (!drawInMemory(context, core.turn, w, h, 0, raw, pixels)) return false;
-  } else {
-    if (!gl.resize(w, h) || !gl.dxLock(gl.interop, 1, &gl.object)) return false;
-    int block = 0;
-    mpv::GlFbo fbo{int(gl.fbo), int(w), int(h), int(kRgba8)};
-    mpv::RenderParam params[] = {{mpv::kRenderGlFbo, &fbo}, {mpv::kRenderBlockForTime, &block}, {mpv::kRenderEnd, nullptr}};
-    const int done = mpv::api()->render_context_render(context, params);
-    glFlush();
-    gl.dxUnlock(gl.interop, 1, &gl.object);
-    D3D11_TEXTURE2D_DESC d{};
-    gl.texture->GetDesc(&d);
-    d.Usage = D3D11_USAGE_STAGING;
-    d.BindFlags = 0;
-    d.CPUAccessFlags = D3D11_CPU_ACCESS_READ;
-    ComPtr<ID3D11Texture2D> copy;
-    D3D11_MAPPED_SUBRESOURCE map{};
-    if (done < 0 || FAILED(gl.device->CreateTexture2D(&d, nullptr, &copy))) return false;
-    gl.immediate->CopyResource(copy.Get(), gl.texture.Get());
-    if (FAILED(gl.immediate->Map(copy.Get(), 0, D3D11_MAP_READ, 0, &map))) return false;
-    pixels.resize(size_t(w) * h);
-    for (UINT y = 0; y < h; y++)
-      memcpy(&pixels[size_t(y) * w], static_cast<const uint8_t*>(map.pData) + size_t(y) * map.RowPitch, size_t(w) * 4);
-    gl.immediate->Unmap(copy.Get(), 0);
+  } else if (!readFromCard(gl, context, w, h, pixels)) {
+    return false;
   }
   if (back % 180) std::swap(w, h);
   pixels = turnedBy(pixels, back, w, h);
-  for (auto& px : pixels) px |= 0xFF000000;
+  for (auto& px : pixels) px |= kOpaque;
   out.width = w;
   out.height = h;
   out.bgra.resize(pixels.size() * 4);
@@ -344,134 +396,201 @@ bool readFrame(VideoCore& core, Gl& gl, mpv::RenderContext* context, Frame& out)
   return true;
 }
 
-void runCore(std::shared_ptr<VideoCore> core) {
-  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
-  const mpv::Api* a = mpv::api();
-  Gl gl;
+// "software" in CHRONO2_VIDEO: the second way, for tests.
+bool softwareForced() {
   wchar_t forced[16] = {};
-  GetEnvironmentVariableW(L"CHRONO2_VIDEO", forced, 16);  // "software": the second way, for tests
-  bool software = !wcscmp(forced, L"software") || !a || !gl.start(core->adapter);
-  mpv::Handle* h = nullptr;
-  mpv::RenderContext* context = nullptr;
-  if (a) {
-    h = mpv::open({{"hwdec", software ? "auto-copy-safe" : "auto-safe"},
-                   {"keep-open", "yes"},
-                   {"volume-max", "200"},
-                   {"audio-client-name", "Chrono"},
-                   {"pause", "yes"},
-                   // The hidden tests are silent.
-                   {"ao", core->hidden ? "null" : "wasapi"}});
-    if (h) {
-      for (int tries = 0; tries < 2 && !context; tries++) {
-        if (tries) software = true;
-        mpv::GlInit init{glProc, nullptr};
-        mpv::RenderParam params[] = {{mpv::kRenderApiType, (void*)(software ? "sw" : "opengl")},
-                                     {software ? mpv::kRenderEnd : mpv::kRenderGlInit, &init},
-                                     {mpv::kRenderEnd, nullptr}};
-        if (a->render_context_create(&context, h, params) < 0) context = nullptr;
-        if (software) break;
-      }
-    }
-  }
-  if (!context) {
-    if (h) a->terminate_destroy(h);
-    gl.end();
-    core->failed = true;
-    core->tell();
-    gCores--;
-    CoUninitialize();
-    return;
-  }
-  core->software = software;
-  logLine("video: %s", software ? "software" : "opengl + d3d11");
-  a->render_context_set_update_callback(
-      context, [](void* p) { SetEvent(static_cast<VideoCore*>(p)->wake); }, core.get());
-  a->set_wakeup_callback(h, [](void* p) { static_cast<VideoCore*>(p)->tell(); }, core.get());
-  // A redraw asked before the engine was ready is not missed.
-  core->mpv = h;
-  core->tell();
+  GetEnvironmentVariableW(L"CHRONO2_VIDEO", forced, 16);
+  return !wcscmp(forced, L"software");
+}
 
-  std::vector<uint8_t> raw;
-  std::vector<uint32_t> made;
-  uint64_t answered = 0;
-  UINT w = 0, h2 = 0;
-  while (WaitForSingleObject(core->wake, INFINITE) == WAIT_OBJECT_0 && !core->quit) {
-    const bool fresh = (a->render_context_update(context) & mpv::kUpdateFrame) != 0;
-    UINT wantW, wantH;
-    uint64_t redraw;
-    int turn;
-    {
-      std::lock_guard lock(core->mutex);
-      turn = core->turn;
-      wantW = core->wantW;
-      wantH = core->wantH;
-      redraw = core->redraw;
-    }
-    if (!fresh && wantW == w && wantH == h2 && redraw == answered) {
-      if (core->grab.exchange(false)) {
-        auto* frame = new Frame;
-        if (!readFrame(*core, gl, context, *frame)) frame->bgra.clear();
-        if (!PostMessageW(core->hwnd, WM_APP_SHOT, 0, LPARAM(frame))) delete frame;
-      }
-      continue;
-    }
-    int block = fresh ? 1 : 0;
-    if (software) {
-      if (!drawInMemory(context, turn, wantW, wantH, block, raw, made)) continue;
-      std::lock_guard lock(core->mutex);
-      core->pixels.swap(made);
-      core->pw = wantW;
-      core->ph = wantH;
-      core->serial++;
-      core->drawn = redraw;
-    } else {
-      const bool ok = gl.resize(wantW, wantH) && gl.dxLock(gl.interop, 1, &gl.object);
-      if (!ok) {
-        // The card was reset: the window, which loses its device too, starts everything again.
-        logLine("video: the card let go");
-        core->failed = true;
-        core->tell();
-        break;
-      }
-      mpv::GlFbo fbo{int(gl.fbo), int(wantW), int(wantH), int(kRgba8)};
-      mpv::RenderParam params[] = {{mpv::kRenderGlFbo, &fbo}, {mpv::kRenderBlockForTime, &block}, {mpv::kRenderEnd, nullptr}};
-      const int done = a->render_context_render(context, params);
-      glFlush();
-      gl.dxUnlock(gl.interop, 1, &gl.object);
-      if (done < 0) continue;
-      if (!publish(*core, gl, redraw)) {
-        logLine("video: the frame could not be shared");
-        core->failed = true;
-        core->tell();
-        break;
-      }
-    }
-    w = wantW;
-    h2 = wantH;
-    answered = redraw;
-    core->tellFrame();
-    if (core->grab) SetEvent(core->wake);
-  }
-  {
-    int64_t late = 0, dropped = 0, drawn = int64_t(core->serial);
-    a->get_property(h, "frame-drop-count", mpv::kInt64, &late);
-    a->get_property(h, "decoder-frame-drop-count", mpv::kInt64, &dropped);
-    logLine("video: %lld frames drawn, %lld shown, %lld dropped, %lld by the decoder", drawn, int64_t(core->shown), late, dropped);
-  }
-  while (!core->quit) WaitForSingleObject(core->wake, INFINITE);  // it failed: until the window lets go
+// The decoder for frames that come in memory: the graphics card's, if there is one.
+const char* copyingDecoder() { return Gfx::noCard ? "no" : "auto-copy-safe"; }
+
+mpv::Handle* openEngine(bool software, bool hidden) {
+  return mpv::open({{"hwdec", software ? copyingDecoder() : "auto-safe"},
+                    {"keep-open", "yes"},
+                    {"volume-max", "200"},
+                    {"audio-client-name", "Chrono"},
+                    {"pause", "yes"},
+                    // The hidden tests are silent.
+                    {"ao", hidden ? "null" : "wasapi"}});
+}
+
+// mpv's renderer, with OpenGL or (`software`) in memory; null when it can't be made.
+mpv::RenderContext* makeRenderer(mpv::Handle* h, bool software) {
+  mpv::GlInit init{glProc, nullptr};
+  mpv::RenderParam params[] = {{mpv::kRenderApiType, (void*)(software ? "sw" : "opengl")},
+                               {software ? mpv::kRenderEnd : mpv::kRenderGlInit, &init},
+                               {mpv::kRenderEnd, nullptr}};
+  mpv::RenderContext* context = nullptr;
+  return mpv::api()->render_context_create(&context, h, params) < 0 ? nullptr : context;
+}
+
+// mpv tells the core's thread of a frame to draw, and the window of the rest.
+void listen(VideoCore& core, mpv::Handle* h, mpv::RenderContext* context) {
+  const mpv::Api* a = mpv::api();
+  a->render_context_set_update_callback(
+      context, [](void* p) { SetEvent(static_cast<VideoCore*>(p)->wake); }, &core);
+  a->set_wakeup_callback(h, [](void* p) { static_cast<VideoCore*>(p)->tell(); }, &core);
+  // A redraw asked before the engine was ready is not missed.
+  core.mpv = h;
+  core.tell();
+}
+
+void letGo(mpv::Handle* h, mpv::RenderContext* context) {
+  const mpv::Api* a = mpv::api();
   a->set_wakeup_callback(h, nullptr, nullptr);
   a->render_context_set_update_callback(context, nullptr, nullptr);
   a->render_context_free(context);
   a->terminate_destroy(h);
-  for (auto& s : core->slots) s = {};
-  gl.end();
+}
+
+Player::FrameCounts countFrames(const VideoCore& core, mpv::Handle* h) {
+  Player::FrameCounts counts{int64_t(core.serial), int64_t(core.shown)};
+  mpv::api()->get_property(h, "frame-drop-count", mpv::kInt64, &counts.late);
+  mpv::api()->get_property(h, "decoder-frame-drop-count", mpv::kInt64, &counts.undecoded);
+  return counts;
+}
+
+void logFrameCounts(const Player::FrameCounts& counts) {
+  logLine("video: %lld frames drawn, %lld shown, %lld dropped, %lld by the decoder", counts.drawn, counts.shown, counts.late,
+          counts.undecoded);
+}
+
+// What the window asks for.
+struct Wanted {
+  UINT w, h;
+  uint64_t redraw;
+  int turn;
+};
+
+Wanted wantedOf(VideoCore& core) {
+  std::lock_guard lock(core.mutex);
+  return {core.wantW, core.wantH, core.redraw, core.turn};
+}
+
+// The frame asked for with Player::grabFrame goes to the window.
+void sendGrabbed(VideoCore& core, Gl& gl, mpv::RenderContext* context) {
+  auto* frame = new Frame;
+  if (!readFrame(core, gl, context, *frame)) frame->bgra.clear();
+  if (!PostMessageW(core.hwnd, WM_APP_SHOT, 0, LPARAM(frame))) delete frame;
+}
+
+// The core's thread while mpv runs: a frame each time mpv has a new one or the window asks for
+// another, until the window lets go or the card does.
+class FrameLoop {
+ public:
+  FrameLoop(VideoCore& core, Gl& gl, mpv::RenderContext* context) : core_(core), gl_(gl), context_(context) {}
+
+  void run() {
+    while (WaitForSingleObject(core_.wake, INFINITE) == WAIT_OBJECT_0 && !core_.quit) {
+      const bool fresh = (mpv::api()->render_context_update(context_) & mpv::kUpdateFrame) != 0;
+      const Wanted want = wantedOf(core_);
+      if (!fresh && want.w == drawnW_ && want.h == drawnH_ && want.redraw == answered_) {
+        if (core_.grab.exchange(false)) sendGrabbed(core_, gl_, context_);
+        continue;
+      }
+      const int block = fresh ? 1 : 0;
+      const Drew drew = core_.software ? drawInMemoryNow(want, block) : drawOnCard(want, block);
+      if (drew == Drew::Lost) break;
+      if (drew == Drew::Nothing) continue;
+      drawnW_ = want.w;
+      drawnH_ = want.h;
+      answered_ = want.redraw;
+      core_.tellFrame();
+      if (core_.grab) SetEvent(core_.wake);
+    }
+  }
+
+ private:
+  enum class Drew { Frame, Nothing, Lost };
+
+  Drew drawInMemoryNow(const Wanted& want, int block) {
+    if (!drawInMemory(context_, want.turn, want.w, want.h, block, raw_, made_)) return Drew::Nothing;
+    std::lock_guard lock(core_.mutex);
+    core_.pixels.swap(made_);
+    core_.pw = want.w;
+    core_.ph = want.h;
+    core_.serial++;
+    core_.drawn = want.redraw;
+    return Drew::Frame;
+  }
+
+  Drew drawOnCard(const Wanted& want, int block) {
+    if (!gl_.lockFor(want.w, want.h)) {
+      // The card was reset: the window, which loses its device too, starts everything again.
+      logLine("video: the card let go");
+      core_.fail();
+      return Drew::Lost;
+    }
+    if (gl_.render(context_, block) < 0) return Drew::Nothing;
+    if (!publish(core_, gl_, want.redraw)) {
+      logLine("video: the frame could not be shared");
+      core_.fail();
+      return Drew::Lost;
+    }
+    return Drew::Frame;
+  }
+
+  VideoCore& core_;
+  Gl& gl_;
+  mpv::RenderContext* context_;
+  std::vector<uint8_t> raw_;
+  std::vector<uint32_t> made_;
+  UINT drawnW_ = 0, drawnH_ = 0;  // the size of the last frame drawn
+  uint64_t answered_ = 0;         // and the redraw it answered
+};
+
+void runCore(std::shared_ptr<VideoCore> core) {
+  CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+  const mpv::Api* a = mpv::api();
+  Gl gl;
+  bool software = softwareForced() || !a || !gl.start(core->adapter);
+  mpv::Handle* h = a ? openEngine(software, core->hidden) : nullptr;
+  mpv::RenderContext* context = h ? makeRenderer(h, software) : nullptr;
+  if (h && !context && !software) {
+    software = true;
+    context = makeRenderer(h, software);
+  }
+  if (context) {
+    core->software = software;
+    logLine("video: %s", software ? "software" : "opengl + d3d11");
+    listen(*core, h, context);
+    FrameLoop(*core, gl, context).run();
+    logFrameCounts(countFrames(*core, h));
+    while (!core->quit) WaitForSingleObject(core->wake, INFINITE);  // it failed: until the window lets go
+    letGo(h, context);
+    for (auto& s : core->slots) s = {};
+    gl.end();
+  } else {
+    if (h) a->terminate_destroy(h);
+    gl.end();
+    core->fail();
+  }
   gCores--;
   CoUninitialize();
 }
 
-// Replies carry the load they belong to and what was asked.
+// Replies carry the load they belong to, what was asked and, for a subtitle file, which one.
 enum Asked { kAskNothing, kAskLoad, kAskTracks, kAskChapters, kAskDuration, kAskParams, kAskSubtitle, kAskHide };
-uint64_t reply(uint64_t load, Asked what, uint64_t which = 0) { return load << 24 | which << 4 | what; }
+constexpr int kLoadShift = 24, kWhichShift = 4;
+constexpr uint64_t kAskedBits = 15, kWhichBits = 0xFFFFF;
+uint64_t reply(uint64_t load, Asked what, uint64_t which = 0) { return load << kLoadShift | which << kWhichShift | what; }
+uint64_t loadOf(uint64_t reply) { return reply >> kLoadShift; }
+Asked askedOf(uint64_t reply) { return Asked(reply & kAskedBits); }
+size_t whichOf(uint64_t reply) { return size_t(reply >> kWhichShift & kWhichBits); }
+
+// While a seek goes, mpv's times wait this long (seconds) for it to get there.
+constexpr double kSeekPatience = 2;
+// A video that is at its start with no picture is asked for it again, every so often, this long.
+constexpr double kPicturePatience = 2;
+constexpr UINT kPictureRetryMs = 100;
+constexpr double kEndMargin = 0.05;  // a seek goes at most this close to the end
+// A video to start this close to its end, or past it, starts from the beginning.
+constexpr double kTooLate = 1;
+// Once mpv says its picture has turned, its frames are awaited this long more (seconds).
+constexpr double kTurnSettles = 0.06;
+constexpr double kUnmutedVolume = 0.5;  // unmuting a video set to nothing
 
 std::vector<VideoTrack> readTracks(const mpv::Node& node) {
   std::vector<VideoTrack> tracks;
@@ -542,45 +661,16 @@ void shownSize(const mpv::Node& params, UINT& w, UINT& h) {
   h = UINT(std::lround(dh));
 }
 
-// mpv's drawing in memory leaves out the turn a file asks for (a phone's video), which its drawing
-// with OpenGL makes: it is drawn lying down and turned here. Gives back w × h pixels, packed.
-bool drawInMemory(mpv::RenderContext* context, int turn, UINT w, UINT h, int block, std::vector<uint8_t>& raw,
-                  std::vector<uint32_t>& out) {
-  const UINT dw = turned(turn) ? h : w, dh = turned(turn) ? w : h;
-  size_t stride = (size_t(dw) * 4 + 63) & ~size_t(63);
-  raw.resize(stride * dh + 64);
-  uint8_t* start = raw.data() + (64 - reinterpret_cast<uintptr_t>(raw.data()) % 64) % 64;
-  int size[2] = {int(dw), int(dh)};
-  mpv::RenderParam params[] = {{mpv::kRenderSwSize, size},         {mpv::kRenderSwFormat, (void*)"bgr0"},
-                               {mpv::kRenderSwStride, &stride},    {mpv::kRenderSwPointer, start},
-                               {mpv::kRenderBlockForTime, &block}, {mpv::kRenderEnd, nullptr}};
-  if (mpv::api()->render_context_render(context, params) < 0) return false;
-  out.resize(size_t(w) * h);
-  for (UINT y = 0; y < dh; y++) {
-    const uint32_t* row = reinterpret_cast<const uint32_t*>(start + y * stride);
-    switch (turn) {
-      case 90:
-        for (UINT x = 0; x < dw; x++) out[size_t(x) * w + (w - 1 - y)] = row[x];
-        break;
-      case 180:
-        for (UINT x = 0; x < dw; x++) out[size_t(h - 1 - y) * w + (w - 1 - x)] = row[x];
-        break;
-      case 270:
-        for (UINT x = 0; x < dw; x++) out[size_t(h - 1 - x) * w + y] = row[x];
-        break;
-      default: memcpy(out.data() + size_t(y) * w, row, size_t(w) * 4);
-    }
-  }
-  return true;
-}
-
 int turnOf(const mpv::Node& params) { return (int(mpv::number(params, "rotate")) % 360 + 360) % 360; }
+
+// A side in whole pixels, one at least.
+UINT pixelSide(double side) { return std::max(1u, UINT(std::lround(side))); }
 
 // Within a box, keeping its shape; never larger than it is.
 void within(UINT boxW, UINT boxH, UINT& w, UINT& h) {
   const double k = std::min({1.0, double(boxW) / w, double(boxH) / h});
-  w = std::max(1u, UINT(std::lround(w * k)));
-  h = std::max(1u, UINT(std::lround(h * k)));
+  w = pixelSide(w * k);
+  h = pixelSide(h * k);
 }
 
 }  // namespace
@@ -589,6 +679,11 @@ void within(UINT boxW, UINT boxH, UINT& w, UINT& h) {
 // The player
 
 Player::~Player() { close(); }
+
+Player::FrameCounts Player::frameCounts() const {
+  mpv::Handle* h = core_ ? core_->mpv.load() : nullptr;
+  return h ? countFrames(*core_, h) : FrameCounts{};
+}
 
 void Player::startCore(Gfx& gfx) {
   core_ = std::make_shared<VideoCore>();
@@ -608,26 +703,25 @@ void Player::close() {
   bitmaps_.clear();
   current_.Reset();
   software_.Reset();
-  if (!core_) return;
+  if (core_) letCoreGo();
+}
+
+void Player::letCoreGo() {
   core_->quit = true;
   SetEvent(core_->wake);
   core_.reset();
 }
 
 void Player::waitAll() {
-  for (int i = 0; i < 200 && gCores > 0; i++) Sleep(10);
+  constexpr int kChecks = 200;
+  constexpr DWORD kCheckEvery = 10;  // ms: two seconds in all
+  for (int i = 0; i < kChecks && gCores > 0; i++) Sleep(kCheckEvery);
 }
 
 void Player::load(HWND hwnd, Gfx& gfx, const std::wstring& path, double at, bool hidden) {
   hwnd_ = hwnd;
   hidden_ = hidden;
-  if (!soundRead_ && !silent) {
-    const Sound s = loadSound();
-    boost = s.boost;
-    volume = std::min(maxVolume(), s.volume);
-    muted = s.muted;
-    soundRead_ = true;
-  }
+  if (!soundRead_ && !silent) readSound();
   path_ = path;
   load_++;
   opened_ = restarted_ = ready_ = false;
@@ -639,7 +733,7 @@ void Player::load(HWND hwnd, Gfx& gfx, const std::wstring& path, double at, bool
     subtitleFiles.clear();
     audioId_ = 0;
   }
-  duration = 0;
+  duration = pictureDue_ = 0;
   playing = ended = false;
   paused_ = true;
   rate = kept_ ? keptRate : 1;
@@ -651,22 +745,30 @@ void Player::load(HWND hwnd, Gfx& gfx, const std::wstring& path, double at, bool
   inPicture_ = turning_ = false;
   turn_ = nextTurn_ = frameTurn_ = 0;
   tracksKnown_ = false;
-  // Its subtitle files are looked up apart: on a slow drive that takes its time.
   filesKnown_ = chosen_ = kept_ || silent;
-  if (!kept_ && !silent)
-    std::thread([hwnd, path, load = load_] {
-      auto* files = new std::vector<std::wstring>(subtitlesBeside(path));
-      if (!PostMessageW(hwnd, WM_APP_SUBS, WPARAM(load), LPARAM(files))) delete files;
-    }).detach();
+  if (!kept_ && !silent) findSubtitleFiles();
+  again_ = kept_;
   kept_ = false;
   // An engine that failed is replaced.
-  if (core_ && core_->failed) {
-    core_->quit = true;
-    SetEvent(core_->wake);
-    core_.reset();
-  }
+  if (core_ && core_->failed) letCoreGo();
   if (!core_) startCore(gfx);
   else if (core_->mpv) openFile();
+}
+
+void Player::readSound() {
+  const Sound s = loadSound();
+  boost = s.boost;
+  volume = std::min(maxVolume(), s.volume);
+  muted = s.muted;
+  soundRead_ = true;
+}
+
+// Looked up apart, as on a slow drive that takes its time: they come with WM_APP_SUBS.
+void Player::findSubtitleFiles() {
+  std::thread([hwnd = hwnd_, path = path_, load = load_] {
+    auto* files = new std::vector<std::wstring>(subtitlesBeside(path));
+    if (!PostMessageW(hwnd, WM_APP_SUBS, WPARAM(load), LPARAM(files))) delete files;
+  }).detach();
 }
 
 void Player::stop() {
@@ -683,21 +785,20 @@ void Player::stop() {
 
 void Player::openFile() {
   opened_ = true;
-  const mpv::Api* a = mpv::api();
+  if (!core_->watched) watch();
   set("pause", true);
   set("speed", rate);
   set("sub-pos", double(place_));
   set("video-rotate", "0");
   set("loop-file", loop ? "inf" : "no");
-  set("volume", volume * 100);
-  set("mute", muted);
+  sendVolume();
   std::string path = narrow(longPath(plainPath(path_)));
+  // Always with `aid`: mpv would keep the last video's track.
+  const std::string aid = silent ? "no" : audioId_ ? std::to_string(audioId_) : "auto";
   char options[96];
-  snprintf(options, sizeof options, "sid=no,start=%.3f,aid=auto", start_);  // (mpv would keep the last video's track)
-  if (silent) snprintf(options, sizeof options, "sid=no,start=%.3f,aid=no", start_);
-  else if (audioId_) snprintf(options, sizeof options, "sid=no,start=%.3f,aid=%lld", start_, audioId_);
+  snprintf(options, sizeof options, "sid=no,start=%.3f,aid=%s", start_, aid.c_str());
   const char* args[] = {"loadfile", path.c_str(), "replace", "-1", options, nullptr};
-  a->command_async(core_->mpv, reply(load_, kAskLoad), args);
+  mpv::api()->command_async(core_->mpv, reply(load_, kAskLoad), args);
 }
 
 void Player::command(std::initializer_list<const char*> args) {
@@ -717,6 +818,11 @@ void Player::set(const char* name, bool value) {
 }
 void Player::set(const char* name, const char* value) { property(name, mpv::kString, &value); }
 
+void Player::sendVolume() {
+  set("volume", volume * 100);
+  set("mute", muted);
+}
+
 void Player::drain() {
   if (!core_) return;
   core_->told = false;
@@ -727,173 +833,264 @@ void Player::drain() {
         onLost();
         return;
       }
-      path_.clear();
-      ready_ = false;
-      playing = false;
-      hold();
-      onFailed(missing ? mpv::kMissing : kNoEngine);
+      fail(missing ? say::noEngine() : say::engineFailed());
     }
     return;
   }
   mpv::Handle* h = core_->mpv;
   if (!h) return;
-  const mpv::Api* a = mpv::api();
-  if (!path_.empty() && !opened_) {
-    static const std::pair<const char*, int> watched[] = {
-        {"time-pos", mpv::kDouble},      {"duration", mpv::kDouble}, {"pause", mpv::kFlag},
-        {"eof-reached", mpv::kFlag},     {"seeking", mpv::kFlag},    {"paused-for-cache", mpv::kFlag},
-        {"aid", mpv::kInt64},            {"sub-text/ass", mpv::kString},
-        {"video-out-params/rotate", mpv::kInt64}};
-    for (auto& [name, format] : watched) a->observe_property(h, 0, name, format);
-    openFile();
-  }
+  if (!path_.empty() && !opened_) openFile();
   bool changed = false;
   for (;;) {
-    const mpv::Event* e = a->wait_event(h, 0);
+    const mpv::Event* e = mpv::api()->wait_event(h, 0);
     if (!e->id) break;
-    const bool mine = e->reply >> 24 == load_;
-    switch (e->id) {
-      case 5:  // the answer to a command: from here on, what comes is this file's
-        if (mine && Asked(e->reply & 15) == kAskLoad) loading_ = load_;
-        if (mine && Asked(e->reply & 15) == kAskSubtitle) {
-          const size_t which = size_t(e->reply >> 4 & 0xFFFFF);
-          const bool still = which < subtitleFiles.size() && subtitle.file == subtitleFiles[which];
-          if (e->error < 0 && still) {
-            subtitle = {};
-            applySubtitle();
-            changed = true;
-            if (onProblem) onProblem(L"No se pudieron leer los subtítulos.");
-          } else if (e->error >= 0 && !still) {
-            applySubtitle();  // another one was picked while this one was read, which put it on
-          }
-        }
-        break;
-      case mpv::kSetPropertyReply:
-        if (mine && Asked(e->reply & 15) == kAskHide) askFrame();
-        break;
-      case mpv::kEndFile:
-        if (loading_ == load_ && static_cast<mpv::EventEndFile*>(e->data)->reason == 4 && !path_.empty()) {
-          path_.clear();
-          ready_ = false;
-          playing = false;
-          hold();
-          if (onFailed) onFailed(kDamaged);
-          return;
-        }
-        break;
-      case mpv::kFileLoaded:
-        if (loading_ != load_ || path_.empty()) break;
-        a->get_property_async(h, reply(load_, kAskTracks), "track-list", mpv::kNode);
-        a->get_property_async(h, reply(load_, kAskChapters), "chapter-list", mpv::kNode);
-        a->get_property_async(h, reply(load_, kAskDuration), "duration", mpv::kDouble);
-        break;
-      case mpv::kPlaybackRestart:
-        seeking_ = 0;
-        if (loading_ == load_ && !path_.empty() && !restarted_)
-          a->get_property_async(h, reply(load_, kAskParams), "video-params", mpv::kNode);
-        changed = true;
-        break;
-      case mpv::kGetPropertyReply: {
-        if (!mine || e->error < 0) break;
-        auto* p = static_cast<mpv::EventProperty*>(e->data);
-        if (p->format == mpv::kDouble) {
-          duration = *static_cast<double*>(p->data);
-          // Left further than it lasts now (another file took its name): from the start.
-          if (!ready_ && duration > 0 && start_ > duration - 1) {
-            start_ = time = 0;
-            command({"seek", "0", "absolute"});
-          }
-        } else if (p->format == mpv::kNode) {
-          const mpv::Node& node = *static_cast<mpv::Node*>(p->data);
-          switch (Asked(e->reply & 15)) {
-            case kAskTracks:
-              tracks = readTracks(node);
-              if (!hasVideo(tracks)) {
-                stop();
-                if (onFailed) onFailed(L"Este archivo no tiene video.");
-                return;
-              }
-              tracksKnown_ = true;
-              if (chosen_) applySubtitle();
-              else chooseSubtitle();
-              break;
-            case kAskChapters:
-              if (node.format == mpv::kArray && node.u.list)
-                for (int i = 0; i < node.u.list->num; i++)
-                  chapters.push_back({mpv::text(node.u.list->values[i], "title"), mpv::number(node.u.list->values[i], "time")});
-              break;
-            case kAskParams: {
-              if (restarted_) break;
-              shownSize(node, width, height);
-              if (!width || !height) break;
-              // Its first frame, as large as the window may show it, is asked for again: only
-              // once that one comes is the video there (a frame before it may be another's).
-              RECT r;
-              GetClientRect(hwnd_, &r);
-              UINT w = width, t = height;
-              within(std::max(1l, r.right), std::max(1l, r.bottom), w, t);
-              restarted_ = true;
-              std::lock_guard lock(core_->mutex);
-              core_->turn = turnOf(node);
-              core_->wantW = w;
-              core_->wantH = t;
-              awaited_ = ++core_->redraw;
-              SetEvent(core_->wake);
-              break;
-            }
-            default: break;
-          }
-        }
-        changed = true;
-        break;
-      }
-      case mpv::kPropertyChange: {
-        auto* p = static_cast<mpv::EventProperty*>(e->data);
-        const std::string name = p->name;
-        if (p->format == mpv::kDouble) {
-          const double v = *static_cast<double*>(p->data);
-          if (name == "time-pos") {
-            // While it goes somewhere the bar stays there, not at the times on the way.
-            if (!ended && (!seeking_ || now() - seeking_ > 2)) time = v, changed = true;
-          } else if (name == "duration") {
-            if (v > 0) duration = v, changed = true;
-          }
-        } else if (p->format == mpv::kFlag) {
-          const bool v = *static_cast<int*>(p->data) != 0;
-          if (name == "pause") {
-            paused_ = v;
-          } else if (name == "eof-reached") {
-            if (v && !ended && ready_) {
-              ended = true;
-              playing = false;
-              time = duration;  // (mpv stays at the last frame's own time)
-              hold();
-              if (onChange) onChange();
-              if (onEnded) onEnded();
-              if (path_.empty() || !ready_) return;  // it moved on to another video
-              break;
-            }
-            if (!v) ended = false;
-          } else {
-            waitingSince = v ? (waitingSince ? waitingSince : now()) : 0;
-          }
-          playing = ready_ && !paused_ && !ended;
-          hold();
-          changed = true;
-        } else if (p->format == mpv::kInt64 && name == "aid") {
-          audioId_ = *static_cast<int64_t*>(p->data);
-          changed = true;
-        } else if (p->format == mpv::kInt64 && name == "video-out-params/rotate") {
-          if (turning_ && *static_cast<int64_t*>(p->data) == (core_->turn + turn_) % 360) turnedAt_ = now(), changed = true;
-        } else if (name == "sub-text/ass") {
-          cue = p->format == mpv::kString && !inPicture_ && !subtitle.none() ? widen(*static_cast<char**>(p->data)) : L"";
-          changed = true;
-        }
-        break;
-      }
+    const Heard heard = hear(*e);
+    if (heard == Heard::Gone) {
+      // The events left are for another turn: mpv says nothing of the next ones until it has been
+      // asked for all of these.
+      if (core_) core_->tell();
+      return;
     }
+    if (heard == Heard::Changed) changed = true;
   }
   if (changed && onChange) onChange();
+}
+
+void Player::fail(const wchar_t* reason) {
+  path_.clear();
+  load_++;
+  ready_ = false;
+  playing = false;
+  hold();
+  if (onFailed) onFailed(reason);
+}
+
+void Player::watch() {
+  core_->watched = true;
+  static const std::pair<const char*, int> watched[] = {
+      {"time-pos", mpv::kDouble},      {"duration", mpv::kDouble}, {"pause", mpv::kFlag},
+      {"eof-reached", mpv::kFlag},     {"seeking", mpv::kFlag},    {"paused-for-cache", mpv::kFlag},
+      {"aid", mpv::kInt64},            {"sub-text/ass", mpv::kString},
+      {"video-out-params/rotate", mpv::kInt64}};
+  for (auto& [name, format] : watched) mpv::api()->observe_property(core_->mpv, 0, name, format);
+}
+
+bool Player::mine(const mpv::Event& e) const { return loadOf(e.reply) == load_; }
+
+Player::Heard Player::hear(const mpv::Event& e) {
+  switch (e.id) {
+    case mpv::kCommandReply: return commandDone(e);
+    case mpv::kSetPropertyReply:
+      if (mine(e) && askedOf(e.reply) == kAskHide) askFrame();
+      return Heard::Nothing;
+    case mpv::kEndFile: return fileEnded(e);
+    case mpv::kFileLoaded:
+      fileLoaded();
+      return Heard::Nothing;
+    case mpv::kPlaybackRestart:
+      playbackRestarted();
+      return Heard::Changed;
+    case mpv::kGetPropertyReply: return propertyRead(e);
+    case mpv::kPropertyChange: return propertyChanged(*static_cast<mpv::EventProperty*>(e.data));
+  }
+  return Heard::Nothing;
+}
+
+Player::Heard Player::commandDone(const mpv::Event& e) {
+  if (!mine(e)) return Heard::Nothing;
+  // From here on, what comes is this file's.
+  if (askedOf(e.reply) == kAskLoad) loading_ = load_;
+  if (askedOf(e.reply) != kAskSubtitle) return Heard::Nothing;
+  const size_t which = whichOf(e.reply);
+  const bool still = which < subtitleFiles.size() && subtitle.file == subtitleFiles[which];
+  if (e.error < 0 && still) {
+    subtitle = {};
+    applySubtitle();
+    if (onProblem) onProblem(say::cannotReadSubtitles());
+    return Heard::Changed;
+  }
+  if (e.error >= 0 && !still) applySubtitle();  // another one was picked while this one was read, which put it on
+  return Heard::Nothing;
+}
+
+Player::Heard Player::fileEnded(const mpv::Event& e) {
+  if (loading_ != load_ || static_cast<mpv::EventEndFile*>(e.data)->reason != mpv::kEndedByError || path_.empty())
+    return Heard::Nothing;
+  fail(say::brokenVideo());
+  return Heard::Gone;
+}
+
+void Player::fileLoaded() {
+  if (loading_ != load_ || path_.empty()) return;
+  const mpv::Api* a = mpv::api();
+  a->get_property_async(core_->mpv, reply(load_, kAskTracks), "track-list", mpv::kNode);
+  a->get_property_async(core_->mpv, reply(load_, kAskChapters), "chapter-list", mpv::kNode);
+  a->get_property_async(core_->mpv, reply(load_, kAskDuration), "duration", mpv::kDouble);
+}
+
+void Player::playbackRestarted() {
+  seeking_ = 0;
+  askPicture();
+}
+
+void Player::askPicture() {
+  if (loading_ == load_ && !path_.empty() && !restarted_)
+    mpv::api()->get_property_async(core_->mpv, reply(load_, kAskParams), "video-params", mpv::kNode);
+}
+
+// mpv is at the start with no picture: the file is damaged, though its sound may be fine, or the picture
+// is late.
+Player::Heard Player::pictureMissing() {
+  if (!pictureDue_) pictureDue_ = now() + kPicturePatience;
+  if (now() < pictureDue_ || waitingSince) {
+    SetTimer(hwnd_, UINT_PTR(this), kPictureRetryMs, [](HWND hwnd, UINT, UINT_PTR id, DWORD) {
+      KillTimer(hwnd, id);
+      auto* player = reinterpret_cast<Player*>(id);
+      if (player->pictureDue_) player->askPicture();
+    });
+    return Heard::Nothing;
+  }
+  command({"stop"});
+  fail(say::brokenVideo());
+  return Heard::Gone;
+}
+
+Player::Heard Player::propertyRead(const mpv::Event& e) {
+  if (!mine(e)) return Heard::Nothing;
+  if (e.error < 0) return askedOf(e.reply) == kAskParams ? pictureMissing() : Heard::Nothing;
+  auto* p = static_cast<mpv::EventProperty*>(e.data);
+  if (p->format == mpv::kDouble) {
+    durationRead(*static_cast<double*>(p->data));
+  } else if (p->format == mpv::kNode) {
+    const mpv::Node& node = *static_cast<mpv::Node*>(p->data);
+    switch (askedOf(e.reply)) {
+      case kAskTracks:
+        if (!tracksRead(node)) return Heard::Gone;
+        break;
+      case kAskChapters: chaptersRead(node); break;
+      case kAskParams:
+        if (!videoParamsRead(node)) return pictureMissing();
+        break;
+      default: break;
+    }
+  }
+  return Heard::Changed;
+}
+
+void Player::durationRead(double seconds) {
+  duration = seconds;
+  // Left further than it lasts now (another file took its name): from the start.
+  if (!ready_ && duration > 0 && start_ > duration - kTooLate) {
+    start_ = time = 0;
+    command({"seek", "0", "absolute"});
+  }
+}
+
+bool Player::tracksRead(const mpv::Node& list) {
+  tracks = readTracks(list);
+  if (!hasVideo(tracks)) {
+    stop();
+    if (onFailed) onFailed(say::noVideoInFile());
+    return false;
+  }
+  tracksKnown_ = true;
+  if (chosen_) applySubtitle();
+  else chooseSubtitle();
+  return true;
+}
+
+void Player::chaptersRead(const mpv::Node& list) {
+  if (list.format == mpv::kArray && list.u.list)
+    for (int i = 0; i < list.u.list->num; i++)
+      chapters.push_back({mpv::text(list.u.list->values[i], "title"), mpv::number(list.u.list->values[i], "time")});
+}
+
+bool Player::videoParamsRead(const mpv::Node& params) {
+  if (restarted_) return true;
+  shownSize(params, width, height);
+  if (!width || !height) return false;
+  pictureDue_ = 0;
+  // Its first frame, as large as the window may show it, is asked for again: only once that one
+  // comes is the video there (a frame before it may be another's).
+  RECT r;
+  GetClientRect(hwnd_, &r);
+  UINT w = width, h = height;
+  within(std::max(1l, r.right), std::max(1l, r.bottom), w, h);
+  restarted_ = true;
+  std::lock_guard lock(core_->mutex);
+  core_->turn = turnOf(params);
+  core_->wantW = w;
+  core_->wantH = h;
+  awaited_ = ++core_->redraw;
+  SetEvent(core_->wake);
+  return true;
+}
+
+Player::Heard Player::propertyChanged(const mpv::EventProperty& p) {
+  const std::string name = p.name;
+  if (p.format == mpv::kDouble) return numberChanged(name, *static_cast<double*>(p.data));
+  if (p.format == mpv::kFlag) return flagChanged(name, *static_cast<int*>(p.data) != 0);
+  if (p.format == mpv::kInt64 && name == "aid") {
+    audioId_ = *static_cast<int64_t*>(p.data);
+    return Heard::Changed;
+  }
+  if (p.format == mpv::kInt64 && name == "video-out-params/rotate") {
+    if (turning_ && *static_cast<int64_t*>(p.data) == (core_->turn + turn_) % 360) {
+      turnedAt_ = now();
+      return Heard::Changed;
+    }
+    return Heard::Nothing;
+  }
+  if (name == "sub-text/ass") {
+    cue = p.format == mpv::kString && !inPicture_ && !subtitle.none() ? widen(*static_cast<char**>(p.data)) : L"";
+    return Heard::Changed;
+  }
+  return Heard::Nothing;
+}
+
+Player::Heard Player::numberChanged(const std::string& name, double value) {
+  if (name == "time-pos") {
+    lastTime_ = value;
+    // While it goes somewhere the bar stays there, not at the times on the way.
+    if (!ended && (!seeking_ || now() - seeking_ > kSeekPatience)) {
+      time = value;
+      return Heard::Changed;
+    }
+    return Heard::Nothing;
+  }
+  if (name == "duration" && value > 0) {
+    duration = value;
+    return Heard::Changed;
+  }
+  return Heard::Nothing;
+}
+
+Player::Heard Player::flagChanged(const std::string& name, bool value) {
+  if (name == "pause") {
+    paused_ = value;
+  } else if (name == "eof-reached") {
+    if (value && !ended && ready_) return reachedEnd();
+    if (!value && ended) {  // a frame back from its end
+      ended = false;
+      time = lastTime_;
+    }
+  } else {  // seeking, or waiting for the file
+    waitingSince = value ? (waitingSince ? waitingSince : now()) : 0;
+  }
+  playing = ready_ && !paused_ && !ended;
+  hold();
+  return Heard::Changed;
+}
+
+Player::Heard Player::reachedEnd() {
+  ended = true;
+  playing = false;
+  time = duration;  // (mpv stays at the last frame's own time)
+  hold();
+  if (onChange) onChange();
+  if (onEnded) onEnded();
+  // Gone when it moved on to another video.
+  return path_.empty() || !ready_ ? Heard::Gone : Heard::Nothing;
 }
 
 void Player::hold() {
@@ -948,8 +1145,9 @@ void Player::rewind() {
 }
 
 void Player::seek(double to) {
-  if (!ready_) return;
-  time = std::max(0.0, duration > 0 ? std::min(to, duration - 0.05) : to);
+  const bool toEnd = duration > kEndMargin && to >= duration - kEndMargin;
+  if (!ready_ || (ended && toEnd)) return;  // (it is there already)
+  time = std::max(0.0, duration > 0 ? std::min(to, duration - kEndMargin) : to);
   ended = false;
   seeking_ = now();
   char at[32];
@@ -959,8 +1157,8 @@ void Player::seek(double to) {
 }
 
 void Player::frameStep(int direction) {
-  if (!ready_) return;
-  ended = false;
+  // At its end there is no next frame; going back, it is no longer ended once mpv says so.
+  if (!ready_ || (ended && direction > 0)) return;
   command({direction > 0 ? "frame-step" : "frame-back-step"});
 }
 
@@ -973,16 +1171,14 @@ void Player::setRate(double value) {
 void Player::setVolume(double value) {
   volume = std::min(maxVolume(), std::max(0.0, std::round(value * 100) / 100));
   muted = volume == 0;
-  set("volume", volume * 100);
-  set("mute", muted);
+  sendVolume();
   saveSound();
 }
 
 void Player::toggleMute() {
   muted = !muted;
-  if (!muted && volume == 0) volume = 0.5;
-  set("volume", volume * 100);
-  set("mute", muted);
+  if (!muted && volume == 0) volume = kUnmutedVolume;
+  sendVolume();
   saveSound();
 }
 
@@ -995,7 +1191,7 @@ void Player::setBoost(bool on) {
 
 void Player::setAudio(int64_t track) {
   audioId_ = track;
-  set("aid", double(track));
+  set("aid", std::to_string(track).c_str());  // (mpv takes no double for it)
   if (onChange) onChange();
 }
 
@@ -1118,7 +1314,7 @@ void Player::setTarget(UINT w, UINT h, int turn) {
   }
   // While it turns, the frame from before stays on show: the next ones may be neither one thing
   // nor the other.
-  if (turning_ && (!turnedAt_ || now() - turnedAt_ < 0.06)) return;
+  if (turning_ && (!turnedAt_ || now() - turnedAt_ < kTurnSettles)) return;
   std::lock_guard lock(core_->mutex);
   if (turning_) {
     turning_ = false;
@@ -1136,46 +1332,13 @@ void Player::setTarget(UINT w, UINT h, int turn) {
 }
 
 ID2D1Bitmap1* Player::frame(Gfx& gfx) {
-  if (!core_ || path_.empty()) return nullptr;
-  core_->frameTold = false;
-  uint64_t serial, drawn;
+  if (!core_) return nullptr;
+  core_->frameTold = false;  // (with no video on show too, or the thread would never tell of another frame)
+  if (path_.empty()) return nullptr;
   {
     std::unique_lock lock(core_->mutex);
-    serial = core_->serial;
-    drawn = core_->drawn;
-    if (!restarted_ || drawn < awaited_ || turning_) return ready_ ? current_.Get() : nullptr;
-    if (serial != shown_ || !current_) {
-      core_->shown++;
-      if (core_->software) {
-        const UINT w = core_->pw, h = core_->ph;
-        if (!software_ || software_->GetPixelSize().width != w || software_->GetPixelSize().height != h) {
-          software_.Reset();
-          gfx.dc()->CreateBitmap(
-              D2D1::SizeU(w, h), core_->pixels.data(), w * 4,
-              D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE,
-                                      D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)),
-              &software_);
-        } else {
-          software_->CopyFromMemory(nullptr, core_->pixels.data(), w * 4);
-        }
-        current_ = software_;
-      } else if (core_->last >= 0) {
-        const auto& slot = core_->slots[core_->last];
-        ComPtr<ID2D1Bitmap1> bitmap;
-        for (auto& o : bitmaps_)
-          if (o.serial == slot.id) bitmap = o.bitmap;
-        if (!bitmap) {
-          bitmap = gfx.shared(slot.handle);
-          if (bitmaps_.size() >= kSlots) bitmaps_.erase(bitmaps_.begin());
-          bitmaps_.push_back({slot.id, bitmap});
-        }
-        if (bitmap) current_ = bitmap;
-        core_->before = core_->held;
-        core_->held = core_->last;
-      }
-      shown_ = serial;
-      frameTurn_ = nextTurn_;
-    }
+    if (!restarted_ || core_->drawn < awaited_ || turning_) return ready_ ? current_.Get() : nullptr;
+    if (core_->serial != shown_ || !current_) takeFrame(gfx);
   }
   if (!ready_ && current_) {
     ready_ = true;
@@ -1183,6 +1346,43 @@ ID2D1Bitmap1* Player::frame(Gfx& gfx) {
     if (onReady) onReady();
   }
   return current_.Get();
+}
+
+void Player::takeFrame(Gfx& gfx) {
+  core_->shown++;
+  if (core_->software) uploadFrame(gfx);
+  else if (core_->last >= 0) openSharedFrame(gfx);
+  shown_ = core_->serial;
+  frameTurn_ = nextTurn_;
+}
+
+void Player::uploadFrame(Gfx& gfx) {
+  const UINT w = core_->pw, h = core_->ph;
+  if (!software_ || software_->GetPixelSize().width != w || software_->GetPixelSize().height != h) {
+    software_.Reset();
+    gfx.dc()->CreateBitmap(
+        D2D1::SizeU(w, h), core_->pixels.data(), w * 4,
+        D2D1::BitmapProperties1(D2D1_BITMAP_OPTIONS_NONE, D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_IGNORE)),
+        &software_);
+  } else {
+    software_->CopyFromMemory(nullptr, core_->pixels.data(), w * 4);
+  }
+  current_ = software_;
+}
+
+void Player::openSharedFrame(Gfx& gfx) {
+  const auto& slot = core_->slots[core_->last];
+  ComPtr<ID2D1Bitmap1> bitmap;
+  for (auto& o : bitmaps_)
+    if (o.serial == slot.id) bitmap = o.bitmap;
+  if (!bitmap) {
+    bitmap = gfx.shared(slot.handle);
+    if (bitmaps_.size() >= kSlots) bitmaps_.erase(bitmaps_.begin());
+    bitmaps_.push_back({slot.id, bitmap});
+  }
+  if (bitmap) current_ = bitmap;
+  core_->before = core_->held;
+  core_->held = core_->last;
 }
 
 void Player::deviceLost() {
@@ -1205,38 +1405,41 @@ std::wstring formatTime(double seconds) {
 }
 
 std::wstring trackName(const VideoTrack& track, int index) {
-  static const std::pair<const wchar_t*, const wchar_t*> languages[] = {
-      {L"spa", L"Español"},  {L"es", L"Español"},   {L"eng", L"Inglés"},    {L"en", L"Inglés"},
-      {L"por", L"Portugués"}, {L"pt", L"Portugués"}, {L"fre", L"Francés"},   {L"fra", L"Francés"},
-      {L"fr", L"Francés"},   {L"ger", L"Alemán"},   {L"deu", L"Alemán"},    {L"de", L"Alemán"},
-      {L"ita", L"Italiano"}, {L"it", L"Italiano"},  {L"jpn", L"Japonés"},   {L"ja", L"Japonés"},
-      {L"kor", L"Coreano"},  {L"ko", L"Coreano"},   {L"chi", L"Chino"},     {L"zho", L"Chino"},
-      {L"zh", L"Chino"},     {L"rus", L"Ruso"},     {L"ru", L"Ruso"},
-      // Chrono 1 left these as their codes.
-      {L"ara", L"Árabe"}, {L"ar", L"Árabe"}, {L"nld", L"Neerlandés"}, {L"nl", L"Neerlandés"}, {L"dut", L"Neerlandés"},
-      {L"pol", L"Polaco"}, {L"pl", L"Polaco"}, {L"swe", L"Sueco"}, {L"sv", L"Sueco"}, {L"nor", L"Noruego"},
-      {L"no", L"Noruego"}, {L"nob", L"Noruego"}, {L"nb", L"Noruego"}, {L"dan", L"Danés"}, {L"da", L"Danés"},
-      {L"fin", L"Finés"}, {L"fi", L"Finés"}, {L"tur", L"Turco"}, {L"tr", L"Turco"}, {L"ell", L"Griego"},
-      {L"el", L"Griego"}, {L"gre", L"Griego"}, {L"heb", L"Hebreo"}, {L"he", L"Hebreo"}, {L"hin", L"Hindi"},
-      {L"hi", L"Hindi"}, {L"tha", L"Tailandés"}, {L"th", L"Tailandés"}, {L"vie", L"Vietnamita"},
-      {L"vi", L"Vietnamita"}, {L"ind", L"Indonesio"}, {L"id", L"Indonesio"}, {L"msa", L"Malayo"}, {L"ms", L"Malayo"},
-      {L"may", L"Malayo"}, {L"fil", L"Filipino"}, {L"tl", L"Filipino"}, {L"ces", L"Checo"}, {L"cs", L"Checo"},
-      {L"cze", L"Checo"}, {L"slk", L"Eslovaco"}, {L"sk", L"Eslovaco"}, {L"slo", L"Eslovaco"}, {L"slv", L"Esloveno"},
-      {L"sl", L"Esloveno"}, {L"hun", L"Húngaro"}, {L"hu", L"Húngaro"}, {L"ron", L"Rumano"}, {L"ro", L"Rumano"},
-      {L"rum", L"Rumano"}, {L"bul", L"Búlgaro"}, {L"bg", L"Búlgaro"}, {L"hrv", L"Croata"}, {L"hr", L"Croata"},
-      {L"srp", L"Serbio"}, {L"sr", L"Serbio"}, {L"ukr", L"Ucraniano"}, {L"uk", L"Ucraniano"}, {L"est", L"Estonio"},
-      {L"et", L"Estonio"}, {L"lav", L"Letón"}, {L"lv", L"Letón"}, {L"lit", L"Lituano"}, {L"lt", L"Lituano"},
-      {L"isl", L"Islandés"}, {L"is", L"Islandés"}, {L"ice", L"Islandés"}, {L"cat", L"Catalán"}, {L"ca", L"Catalán"},
-      {L"glg", L"Gallego"}, {L"gl", L"Gallego"}, {L"eus", L"Vasco"}, {L"eu", L"Vasco"}, {L"baq", L"Vasco"},
-      {L"lat", L"Latín"}, {L"la", L"Latín"}, {L"fas", L"Persa"}, {L"fa", L"Persa"}, {L"per", L"Persa"},
-      {L"tam", L"Tamil"}, {L"ta", L"Tamil"}, {L"tel", L"Telugu"}, {L"te", L"Telugu"}, {L"ben", L"Bengalí"},
-      {L"bn", L"Bengalí"}, {L"urd", L"Urdu"}, {L"ur", L"Urdu"}};
+  static const std::pair<const wchar_t*, say::Text> languages[] = {
+      {L"spa", say::inSpanish}, {L"es", say::inSpanish}, {L"eng", say::inEnglish}, {L"en", say::inEnglish},
+      {L"por", say::inPortuguese}, {L"pt", say::inPortuguese}, {L"fre", say::inFrench}, {L"fra", say::inFrench},
+      {L"fr", say::inFrench}, {L"ger", say::inGerman}, {L"deu", say::inGerman}, {L"de", say::inGerman},
+      {L"ita", say::inItalian}, {L"it", say::inItalian}, {L"jpn", say::inJapanese}, {L"ja", say::inJapanese},
+      {L"kor", say::inKorean}, {L"ko", say::inKorean}, {L"chi", say::inChinese}, {L"zho", say::inChinese},
+      {L"zh", say::inChinese}, {L"rus", say::inRussian}, {L"ru", say::inRussian}, {L"ara", say::inArabic},
+      {L"ar", say::inArabic}, {L"nld", say::inDutch}, {L"nl", say::inDutch}, {L"dut", say::inDutch},
+      {L"pol", say::inPolish}, {L"pl", say::inPolish}, {L"swe", say::inSwedish}, {L"sv", say::inSwedish},
+      {L"nor", say::inNorwegian}, {L"no", say::inNorwegian}, {L"nob", say::inNorwegian}, {L"nb", say::inNorwegian},
+      {L"dan", say::inDanish}, {L"da", say::inDanish}, {L"fin", say::inFinnish}, {L"fi", say::inFinnish},
+      {L"tur", say::inTurkish}, {L"tr", say::inTurkish}, {L"ell", say::inGreek}, {L"el", say::inGreek},
+      {L"gre", say::inGreek}, {L"heb", say::inHebrew}, {L"he", say::inHebrew}, {L"hin", say::inHindi},
+      {L"hi", say::inHindi}, {L"tha", say::inThai}, {L"th", say::inThai}, {L"vie", say::inVietnamese},
+      {L"vi", say::inVietnamese}, {L"ind", say::inIndonesian}, {L"id", say::inIndonesian}, {L"msa", say::inMalay},
+      {L"ms", say::inMalay}, {L"may", say::inMalay}, {L"fil", say::inFilipino}, {L"tl", say::inFilipino},
+      {L"ces", say::inCzech}, {L"cs", say::inCzech}, {L"cze", say::inCzech}, {L"slk", say::inSlovak},
+      {L"sk", say::inSlovak}, {L"slo", say::inSlovak}, {L"slv", say::inSlovenian}, {L"sl", say::inSlovenian},
+      {L"hun", say::inHungarian}, {L"hu", say::inHungarian}, {L"ron", say::inRomanian}, {L"ro", say::inRomanian},
+      {L"rum", say::inRomanian}, {L"bul", say::inBulgarian}, {L"bg", say::inBulgarian}, {L"hrv", say::inCroatian},
+      {L"hr", say::inCroatian}, {L"srp", say::inSerbian}, {L"sr", say::inSerbian}, {L"ukr", say::inUkrainian},
+      {L"uk", say::inUkrainian}, {L"est", say::inEstonian}, {L"et", say::inEstonian}, {L"lav", say::inLatvian},
+      {L"lv", say::inLatvian}, {L"lit", say::inLithuanian}, {L"lt", say::inLithuanian}, {L"isl", say::inIcelandic},
+      {L"is", say::inIcelandic}, {L"ice", say::inIcelandic}, {L"cat", say::inCatalan}, {L"ca", say::inCatalan},
+      {L"glg", say::inGalician}, {L"gl", say::inGalician}, {L"eus", say::inBasque}, {L"eu", say::inBasque},
+      {L"baq", say::inBasque}, {L"lat", say::inLatin}, {L"la", say::inLatin}, {L"fas", say::inPersian},
+      {L"fa", say::inPersian}, {L"per", say::inPersian}, {L"tam", say::inTamil}, {L"ta", say::inTamil},
+      {L"tel", say::inTelugu}, {L"te", say::inTelugu}, {L"ben", say::inBengali}, {L"bn", say::inBengali},
+      {L"urd", say::inUrdu}, {L"ur", say::inUrdu}};
   std::wstring language = track.lang;
   // ("es-419" and "pt-BR" go by their language.)
   const std::wstring tag = lower(track.lang.substr(0, track.lang.find(L'-')));
   for (auto& [code, name] : languages)
-    if (tag == code) language = name;
-  if (track.title.empty()) return language.empty() ? L"Pista " + std::to_wstring(index + 1) : language;
+    if (tag == code) language = name();
+  if (track.title.empty()) return language.empty() ? say::with(say::trackNumber, std::to_wstring(index + 1)) : language;
   if (!language.empty() && track.title.find(language) == std::wstring::npos) return track.title + L" (" + language + L")";
   return track.title;
 }
@@ -1253,7 +1456,7 @@ std::wstring rateName(double rate) {
   swprintf_s(buf, L"%g", rate);
   std::wstring s = buf;
   for (auto& c : s)
-    if (c == L'.') c = L',';
+    if (c == L'.') c = say::decimalMark()[0];
   return s + L"×";
 }
 
@@ -1284,7 +1487,7 @@ class Stills {
     const std::string file = narrow(longPath(plainPath(path)));
     const char* load[] = {"loadfile", file.c_str(), nullptr};
     a->command(h_, load);
-    if (!arrive(20)) return false;
+    if (!arrive(kArriveWait)) return false;
     mpv::Node node{};
     if (a->get_property(h_, "video-params", mpv::kNode, &node) < 0) return false;
     shownSize(node, width, height);
@@ -1298,18 +1501,20 @@ class Stills {
     char to[32];
     snprintf(to, sizeof to, "%.3f", at);
     const char* seek[] = {"seek", to, exact ? "absolute+exact" : "absolute+keyframes", nullptr};
-    return mpv::api()->command(h_, seek) >= 0 && arrive(20);
+    return mpv::api()->command(h_, seek) >= 0 && arrive(kArriveWait);
   }
 
   bool draw(UINT w, UINT h, std::vector<uint8_t>& pixels) {
     if (!drawInMemory(context_, turn_, w, h, 0, raw_, made_)) return false;
-    for (auto& p : made_) p |= 0xFF000000;
+    for (auto& p : made_) p |= kOpaque;
     pixels.resize(made_.size() * 4);
     memcpy(pixels.data(), made_.data(), pixels.size());
     return true;
   }
 
  private:
+  static constexpr double kArriveWait = 20;  // seconds a file or a seek may take
+
   // Until the frame it goes to is there, so many seconds at most.
   bool arrive(double most) {
     const mpv::Api* a = mpv::api();
@@ -1342,6 +1547,16 @@ class Stills {
   std::vector<uint32_t> made_;
 };
 
+// Seen at its thumbnail's size: under 14 levels of 255 on average (green counting twice), in a
+// pixel out of four.
+bool allButBlack(const std::vector<uint8_t>& bgra) {
+  constexpr size_t kStep = 16;  // bytes: every fourth pixel
+  constexpr int kDarkest = 14;
+  uint64_t light = 0;
+  for (size_t i = 0; i + 3 < bgra.size(); i += kStep) light += bgra[i] + bgra[i + 1] * 2 + bgra[i + 2];
+  return light < bgra.size() / kStep * 4 * kDarkest;
+}
+
 }  // namespace
 
 bool videoThumb(const std::wstring& path, UINT side, const std::atomic<bool>& quit, UINT& width, UINT& height,
@@ -1353,15 +1568,14 @@ bool videoThumb(const std::wstring& path, UINT side, const std::atomic<bool>& qu
   if (!stills.open(path, "no", "10%")) return false;
   duration = stills.duration;
   const double k = std::min(1.0, double(side) / std::min(stills.width, stills.height));
-  width = std::max(1u, UINT(std::lround(stills.width * k)));
-  height = std::max(1u, UINT(std::lround(stills.height * k)));
+  width = pixelSide(stills.width * k);
+  height = pixelSide(stills.height * k);
   if (!stills.draw(width, height, pixels)) return false;
   // A key frame that is all but black (a video that fades in, opened at its start) says nothing:
   // then the frame a tenth of the way in itself, 30 s in at most.
-  uint64_t light = 0;
-  for (size_t i = 0; i + 3 < pixels.size(); i += 16) light += pixels[i] + pixels[i + 1] * 2 + pixels[i + 2];
-  const double at = std::min(duration * 0.1, 30.0);
-  if (light < pixels.size() / 16 * 4 * 14 && at > 0.05 && stills.seek(at, true)) {
+  constexpr double kShare = 0.1, kLatest = 30, kShortest = 0.05;
+  const double at = std::min(duration * kShare, kLatest);
+  if (allButBlack(pixels) && at > kShortest && stills.seek(at, true)) {
     std::vector<uint8_t> later;
     if (stills.draw(width, height, later)) pixels = std::move(later);
   }
@@ -1375,9 +1589,10 @@ std::shared_ptr<Storyboard> Storyboard::start(HWND hwnd, const Entry& video, dou
                                               float scale) {
   auto board = std::make_shared<Storyboard>();
   // 160 px wide; a tall video's are smaller, so the preview never covers half the screen.
-  const double k = std::min(160.0 / shownW, 96.0 / shownH);
-  board->w = std::max(1u, UINT(std::lround(shownW * k * scale)));
-  board->h = std::max(1u, UINT(std::lround(shownH * k * scale)));
+  constexpr double kWidest = 160, kTallest = 96;
+  const double k = std::min(kWidest / shownW, kTallest / shownH);
+  board->w = pixelSide(shownW * k * scale);
+  board->h = pixelSide(shownH * k * scale);
   board->interval = std::max(1.0, duration / kMost);
   board->pictures.resize(std::max(1, std::min(kMost, int(std::ceil(duration / board->interval)))));
   gCores++;
@@ -1392,18 +1607,19 @@ std::shared_ptr<Storyboard> Storyboard::start(HWND hwnd, const Entry& video, dou
 }
 
 void Storyboard::make(HWND hwnd, const Entry& video) {
-  const int count = int(pictures.size()), rows = (count + 9) / 10;
-  const size_t line = size_t(w) * 4;
   // Kept in the thumbnails' cache as one picture, ten to a row.
+  constexpr int kPerRow = 10;
+  const int count = int(pictures.size()), rows = (count + kPerRow - 1) / kPerRow;
+  const size_t line = size_t(w) * 4;
+  const auto inSheet = [&](int i, UINT y) { return (size_t(i / kPerRow * h + y) * kPerRow + i % kPerRow) * line; };
   const std::wstring file =
       cachePath(thumbKey(video) + L"|tira " + std::to_wstring(w) + L"x" + std::to_wstring(h), L"jpg");
   Thumb sheet;
-  if (readCached(file, sheet) && sheet.width == w * 10 && sheet.height == h * rows) {
+  if (readCached(file, sheet) && sheet.width == w * kPerRow && sheet.height == h * rows) {
     std::lock_guard lock(mutex);
     for (int i = 0; i < count; i++) {
       pictures[i].resize(line * h);
-      for (UINT y = 0; y < h; y++)
-        memcpy(&pictures[i][y * line], &sheet.pixels[(size_t(i / 10 * h + y) * 10 + i % 10) * line], line);
+      for (UINT y = 0; y < h; y++) memcpy(&pictures[i][y * line], &sheet.pixels[inSheet(i, y)], line);
     }
     PostMessageW(hwnd, WM_APP_BOARD, 0, 0);
     return;
@@ -1414,7 +1630,7 @@ void Storyboard::make(HWND hwnd, const Entry& video) {
   if (quit || !mpv::api()) return;
   const double began = now();
   Stills stills(quit);
-  if (!stills.open(video.path, "auto-copy-safe")) return;
+  if (!stills.open(video.path, copyingDecoder())) return;
   // First the one under the mouse, then all along the video, ever closer.
   std::vector<int> order;
   for (int step = 16; step; step /= 2)
@@ -1436,12 +1652,11 @@ void Storyboard::make(HWND hwnd, const Entry& video) {
   if (quit) return;
   logLine("preview: %d pictures in %.1f s", count, now() - began);
   sheet = {};
-  sheet.width = w * 10;
+  sheet.width = w * kPerRow;
   sheet.height = h * rows;
-  sheet.pixels.assign(line * 10 * h * rows, 0);
+  sheet.pixels.assign(line * kPerRow * h * rows, 0);
   for (int i = 0; i < count; i++)
-    for (UINT y = 0; y < h; y++)
-      memcpy(&sheet.pixels[(size_t(i / 10 * h + y) * 10 + i % 10) * line], &pictures[i][y * line], line);
+    for (UINT y = 0; y < h; y++) memcpy(&sheet.pixels[inSheet(i, y)], &pictures[i][y * line], line);
   writeCached(file, sheet);
 }
 

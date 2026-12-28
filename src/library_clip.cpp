@@ -3,6 +3,12 @@
 // thumbnail (Chrono 1's Thumbnail.svelte).
 #include "library.h"
 
+namespace {
+
+constexpr UINT kRestMs = 350;  // the mouse rests this long on a video's card before it plays
+
+}  // namespace
+
 // Each frame: the mouse reached a card, or left it.
 void Library::restOnCard() {
   std::wstring path;
@@ -14,7 +20,7 @@ void Library::restOnCard() {
   if (path == restPath_) return;
   stopClip();
   restPath_ = path;
-  if (!path.empty()) SetTimer(hwnd_, kTimerClip, 350, nullptr);
+  if (!path.empty()) SetTimer(hwnd_, kTimerClip, kRestMs, nullptr);
 }
 
 void Library::clipTimer() {
@@ -28,7 +34,8 @@ void Library::clipTimer() {
     clipIn_.play(0, 1, 0.25, kEase);
     dirty_ = true;
   };
-  clip_.onFailed = [this](const std::wstring&) { stopClip(); };
+  // It is tried again once the mouse comes back to it, not while it rests there.
+  clip_.onFailed = [this](const std::wstring&) { clipPath_.clear(); };
   clip_.load(hwnd_, gfx_, clipPath_, 0, offscreen_);
 }
 

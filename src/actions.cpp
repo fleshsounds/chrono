@@ -10,13 +10,22 @@
 #include <shellapi.h>
 #include <shlobj.h>
 #include <shobjidl.h>
+#include <atomic>
 #include <chrono>
 #include <thread>
 
 namespace actions {
 namespace {
 
-constexpr uint64_t kLimit = 512ull << 20;  // media::DECODE_LIMIT
+constexpr uint64_t kDecodeLimit = 512ull << 20;  // media::DECODE_LIMIT
+// JPEG has no transparency, and a lower quality leaves visible blocks (Chrono 1: 92).
+constexpr float kJpegQuality = 0.92f;
+const wchar_t* const kTempSuffix = L".chrono-tmp";  // a file being written, beside its destination
+
+// A photo of a hundred megapixels on a slow disk takes its time; one that hangs is let go.
+constexpr ULONGLONG kJobsAtMostMs = 120000;
+constexpr DWORD kJobsCheckMs = 10;
+std::atomic<int> gJobs{0};
 
 void post(HWND reply, std::wstring error, std::wstring done) {
   auto* d = new ActionDone{std::move(error), std::move(done)};
@@ -26,11 +35,13 @@ void post(HWND reply, std::wstring error, std::wstring done) {
 // A worker with COM, as WIC needs.
 template <class F>
 void work(F f) {
+  jobBegins();
   std::thread([f] {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     f();
     releaseWic();
     CoUninitialize();
+    jobEnds();
   }).detach();
 }
 
@@ -40,20 +51,61 @@ struct Pixels {
   std::vector<uint8_t> bgra;  // rows of w * 4 bytes
   bool opaque = true;
 };
+
+bool allOpaque(const std::vector<uint8_t>& bgra) {
+  for (size_t i = 3; i < bgra.size(); i += 4)
+    if (bgra[i] != 255) return false;
+  return true;
+}
+
+bool openFirstFrame(IWICImagingFactory* f, const std::wstring& path, ComPtr<IWICBitmapDecoder>& decoder,
+                    ComPtr<IWICBitmapFrameDecode>& frame) {
+  return f &&
+         SUCCEEDED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
+                                                WICDecodeMetadataCacheOnDemand, &decoder)) &&
+         SUCCEEDED(decoder->GetFrame(0, &frame));
+}
+
+// `source` at w × h, smoothed; null when it cannot be.
+ComPtr<IWICBitmapSource> scaled(IWICImagingFactory* f, const ComPtr<IWICBitmapSource>& source, UINT w, UINT h) {
+  ComPtr<IWICBitmapScaler> scaler;
+  f->CreateBitmapScaler(&scaler);
+  if (FAILED(scaler->Initialize(source.Get(), w, h, WICBitmapInterpolationModeHighQualityCubic))) return nullptr;
+  return scaler;
+}
+
+// What turns stored pixels upright, for each EXIF orientation (1 to 8).
+const WICBitmapTransformOptions kUprightTurns[9] = {
+    WICBitmapTransformRotate0, WICBitmapTransformRotate0, WICBitmapTransformFlipHorizontal,
+    WICBitmapTransformRotate180, WICBitmapTransformFlipVertical,
+    WICBitmapTransformOptions(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal),
+    WICBitmapTransformRotate90,
+    WICBitmapTransformOptions(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal),
+    WICBitmapTransformRotate270};
+
+// `source` turned upright as its EXIF orientation says; turning needs the pixels in memory.
+ComPtr<IWICBitmapSource> upright(IWICImagingFactory* f, const ComPtr<IWICBitmapSource>& source, int orientation) {
+  if (orientation <= 1) return source;
+  ComPtr<IWICBitmap> held;
+  ComPtr<IWICBitmapFlipRotator> turn;
+  if (SUCCEEDED(f->CreateBitmapFromSource(source.Get(), WICBitmapCacheOnLoad, &held)) &&
+      SUCCEEDED(f->CreateBitmapFlipRotator(&turn)) && SUCCEEDED(turn->Initialize(held.Get(), kUprightTurns[orientation])))
+    return turn;
+  return source;
+}
+
 bool readPixels(const std::wstring& path, UINT width, Pixels& out, std::wstring& error) {
   IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
   ComPtr<IWICBitmapFrameDecode> frame;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
-      FAILED(decoder->GetFrame(0, &frame))) {
-    error = L"No se pudo leer la imagen.";
+  if (!openFirstFrame(f, path, decoder, frame)) {
+    error = say::cannotReadPicture();
     return false;
   }
   UINT w = 0, h = 0;
   frame->GetSize(&w, &h);
   if (!w || !h) {
-    error = L"No se pudo leer la imagen.";
+    error = say::cannotReadPicture();
     return false;
   }
   GUID container{};
@@ -61,57 +113,36 @@ bool readPixels(const std::wstring& path, UINT width, Pixels& out, std::wstring&
   const int orientation = exifOrientation(frame.Get(), container);
   // A giant photo is never held whole: it can only be made smaller, read a few rows at a time and
   // made upright after that.
-  const bool giant = uint64_t(w) * h * 4 > kLimit;
+  const bool giant = uint64_t(w) * h * 4 > kDecodeLimit;
   const bool sideways = orientation >= 5;
   const UINT upW = sideways ? h : w, upH = sideways ? w : h;
   const UINT smallH = width ? std::max<UINT>(1, UINT(std::lround(double(upH) * width / upW))) : 0;
-  if (giant && (!width || width >= upW || uint64_t(width) * smallH * 4 > kLimit)) {
-    error = L"La imagen es demasiado grande para esto. Podés hacer una copia más chica con «Cambiar tamaño».";
+  if (giant && (!width || width >= upW || uint64_t(width) * smallH * 4 > kDecodeLimit)) {
+    error = say::tooLargeButResizes();
     return false;
   }
-  ComPtr<IWICFormatConverter> conv;
-  f->CreateFormatConverter(&conv);
-  if (FAILED(conv->Initialize(frame.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0,
-                              WICBitmapPaletteTypeCustom))) {
-    error = L"No se pudo leer la imagen.";
+  ComPtr<IWICBitmapSource> source = toDisplay(frame.Get(), frame.Get(), GUID_WICPixelFormat32bppBGRA);
+  if (!source) {
+    error = say::cannotReadPicture();
     return false;
   }
-  ComPtr<IWICBitmapSource> source = conv;
   if (giant) {
-    ComPtr<IWICBitmapScaler> scaler;
-    f->CreateBitmapScaler(&scaler);
-    if (FAILED(scaler->Initialize(source.Get(), sideways ? smallH : width, sideways ? width : smallH,
-                                  WICBitmapInterpolationModeHighQualityCubic))) {
-      error = L"No se pudo cambiar el tamaño de la imagen.";
+    source = scaled(f, source, sideways ? smallH : width, sideways ? width : smallH);
+    if (!source) {
+      error = say::cannotResize();
       return false;
     }
-    source = scaler;
     width = 0;  // done
   }
-  static const WICBitmapTransformOptions turns[9] = {
-      WICBitmapTransformRotate0, WICBitmapTransformRotate0, WICBitmapTransformFlipHorizontal,
-      WICBitmapTransformRotate180, WICBitmapTransformFlipVertical,
-      WICBitmapTransformOptions(WICBitmapTransformRotate90 | WICBitmapTransformFlipHorizontal),
-      WICBitmapTransformRotate90,
-      WICBitmapTransformOptions(WICBitmapTransformRotate270 | WICBitmapTransformFlipHorizontal),
-      WICBitmapTransformRotate270};
-  if (orientation > 1) {
-    ComPtr<IWICBitmap> held;
-    ComPtr<IWICBitmapFlipRotator> turn;
-    if (SUCCEEDED(f->CreateBitmapFromSource(source.Get(), WICBitmapCacheOnLoad, &held)) &&
-        SUCCEEDED(f->CreateBitmapFlipRotator(&turn)) && SUCCEEDED(turn->Initialize(held.Get(), turns[orientation])))
-      source = turn;
-  }
+  source = upright(f, source, orientation);
   source->GetSize(&w, &h);
   if (width && width != w) {
     const UINT th = std::max<UINT>(1, UINT(std::lround(double(h) * width / w)));
-    ComPtr<IWICBitmapScaler> scaler;
-    f->CreateBitmapScaler(&scaler);
-    if (FAILED(scaler->Initialize(source.Get(), width, th, WICBitmapInterpolationModeHighQualityCubic))) {
-      error = L"No se pudo cambiar el tamaño de la imagen.";
+    source = scaled(f, source, width, th);
+    if (!source) {
+      error = say::cannotResize();
       return false;
     }
-    source = scaler;
     w = width;
     h = th;
   }
@@ -119,15 +150,28 @@ bool readPixels(const std::wstring& path, UINT width, Pixels& out, std::wstring&
   out.h = h;
   out.bgra.resize(size_t(w) * h * 4);
   if (FAILED(source->CopyPixels(nullptr, w * 4, UINT(out.bgra.size()), out.bgra.data()))) {
-    error = L"No se pudo leer la imagen.";
+    error = say::cannotReadPicture();
     return false;
   }
-  for (size_t i = 3; i < out.bgra.size() && out.opaque; i += 4) out.opaque = out.bgra[i] == 255;
+  out.opaque = allOpaque(out.bgra);
   return true;
 }
 
-// The pixels as a file of `container`'s format, in memory.
+void writeOption(IPropertyBag2* props, const wchar_t* name, VARIANT& value) {
+  PROPBAG2 option{};
+  option.pstrName = const_cast<wchar_t*>(name);
+  props->Write(1, &option, &value);
+}
+
+// The pixels as a file of `container`'s format, in memory. In a JPEG, which has no transparency, what
+// shows through is white, as on the cards.
 bool encode(const Pixels& px, const GUID& container, std::vector<uint8_t>& bytes) {
+  if (container == GUID_ContainerFormatJpeg && !px.opaque) {
+    Pixels paper = px;
+    layOnWhite(paper.bgra);
+    paper.opaque = true;
+    return encode(paper, container, bytes);
+  }
   IWICImagingFactory* f = wicFactory();
   ComPtr<IStream> stream;
   if (FAILED(CreateStreamOnHGlobal(nullptr, TRUE, &stream))) return false;
@@ -140,23 +184,16 @@ bool encode(const Pixels& px, const GUID& container, std::vector<uint8_t>& bytes
   if (FAILED(encoder->CreateNewFrame(&frame, &props))) return false;
   const bool jpeg = container == GUID_ContainerFormatJpeg, bmp = container == GUID_ContainerFormatBmp,
              gif = container == GUID_ContainerFormatGif;
+  VARIANT v;
+  VariantInit(&v);
   if (jpeg) {
-    // JPEG has no transparency, and a lower quality leaves visible blocks (Chrono 1: 92).
-    PROPBAG2 opt{};
-    opt.pstrName = const_cast<wchar_t*>(L"ImageQuality");
-    VARIANT v;
-    VariantInit(&v);
     v.vt = VT_R4;
-    v.fltVal = 0.92f;
-    props->Write(1, &opt, &v);
+    v.fltVal = kJpegQuality;
+    writeOption(props.Get(), L"ImageQuality", v);
   } else if (bmp && !px.opaque) {
-    PROPBAG2 opt{};
-    opt.pstrName = const_cast<wchar_t*>(L"EnableV5Header32bppBGRA");
-    VARIANT v;
-    VariantInit(&v);
     v.vt = VT_BOOL;
     v.boolVal = VARIANT_TRUE;
-    props->Write(1, &opt, &v);
+    writeOption(props.Get(), L"EnableV5Header32bppBGRA", v);
   }
   if (FAILED(frame->Initialize(props.Get())) || FAILED(frame->SetSize(px.w, px.h))) return false;
   ComPtr<IWICBitmap> bitmap;
@@ -178,7 +215,7 @@ bool encode(const Pixels& px, const GUID& container, std::vector<uint8_t>& bytes
     ComPtr<IWICFormatConverter> conv;
     f->CreateFormatConverter(&conv);
     if (FAILED(conv->Initialize(bitmap.Get(), format, WICBitmapDitherTypeNone, palette.Get(), 0,
-                                palette ? WICBitmapPaletteTypeCustom : WICBitmapPaletteTypeCustom)))
+                                WICBitmapPaletteTypeCustom)))
       return false;
     source = conv;
   }
@@ -196,6 +233,17 @@ bool encode(const Pixels& px, const GUID& container, std::vector<uint8_t>& bytes
 
 bool jpegExt(const std::wstring& e) { return e == L"jpg" || e == L"jpeg" || e == L"jfif"; }
 
+// The WIC container that writes `ext` (WebP has an encoder of its own); false for one Chrono doesn't write.
+bool wicContainer(const std::wstring& ext, GUID& container) {
+  if (jpegExt(ext)) container = GUID_ContainerFormatJpeg;
+  else if (ext == L"png") container = GUID_ContainerFormatPng;
+  else if (ext == L"bmp") container = GUID_ContainerFormatBmp;
+  else if (ext == L"tif" || ext == L"tiff") container = GUID_ContainerFormatTiff;
+  else if (ext == L"gif") container = GUID_ContainerFormatGif;
+  else return false;
+  return true;
+}
+
 bool writeFile(const std::wstring& path, const std::vector<uint8_t>& bytes) {
   HANDLE h = CreateFileW(longPath(path).c_str(), GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
   if (h == INVALID_HANDLE_VALUE) return false;
@@ -206,16 +254,16 @@ bool writeFile(const std::wstring& path, const std::vector<uint8_t>& bytes) {
   return ok;
 }
 
-// media::export: a copy of the photo at `dest` (never over the photo itself), re-encoded in the
-// destination's format or at another width when needed, written aside and moved into place.
 }  // namespace
 
+// media::export: a copy of the photo at `dest` (never over the photo itself), re-encoded in the
+// destination's format or at another width when needed, written aside and moved into place.
 std::wstring exportTo(const std::wstring& path, const std::wstring& dest, UINT width) {
-  if (sameOnDisk(path, dest)) return L"Elegí otro nombre: Chrono no reemplaza la foto original.";
+  if (sameOnDisk(path, dest)) return say::nameOfOriginal();
   // Nor the original the editor keeps of it.
-  if (sameOnDisk(edit::backupOf(path), dest)) return L"Elegí otro nombre: ahí está la original que guarda Chrono.";
+  if (sameOnDisk(edit::backupOf(path), dest)) return say::nameOfKeptOriginal();
   const std::wstring from = extensionOf(path), to = extensionOf(dest);
-  const std::wstring temp = dest + L".chrono-tmp";
+  const std::wstring temp = dest + kTempSuffix;
   std::wstring error;
   bool written = false;
   if (!width && (to == from || (jpegExt(to) && jpegExt(from)))) {
@@ -224,18 +272,13 @@ std::wstring exportTo(const std::wstring& path, const std::wstring& dest, UINT w
   } else {
     GUID container{};
     const bool webp = to == L"webp";
-    if (jpegExt(to)) container = GUID_ContainerFormatJpeg;
-    else if (to == L"png") container = GUID_ContainerFormatPng;
-    else if (to == L"bmp") container = GUID_ContainerFormatBmp;
-    else if (to == L"tif" || to == L"tiff") container = GUID_ContainerFormatTiff;
-    else if (to == L"gif") container = GUID_ContainerFormatGif;
-    else if (!webp) return L"Elegí JPG, PNG, WebP, BMP o TIFF.";
-    if (!decodable(from)) return L"Esta imagen solo se puede guardar como copia, en su mismo formato.";
+    if (!webp && !wicContainer(to, container)) return say::pickFormat();
+    if (!decodable(from)) return say::onlyAsCopy();
     Pixels px;
     if (!readPixels(path, width, px, error)) return error;
     std::vector<uint8_t> bytes;
     if (webp ? !encodeWebpLossless(px.bgra.data(), px.w, px.h, px.w * 4, bytes) : !encode(px, container, bytes))
-      error = L"no se pudo convertir";
+      error = say::notConverted();
     else if (!writeFile(temp, bytes))
       error = winError(GetLastError());
     else
@@ -247,7 +290,7 @@ std::wstring exportTo(const std::wstring& path, const std::wstring& dest, UINT w
   }
   if (!written) {
     DeleteFileW(longPath(temp).c_str());
-    return L"No se pudo guardar la imagen: " + error;
+    return say::with(say::cannotSavePicture, error);
   }
   return L"";
 }
@@ -267,16 +310,15 @@ std::wstring shellVerb(const std::wstring& path, const wchar_t* verb) {
     OPENASINFO oa{file.c_str(), nullptr, OAIF_EXEC | OAIF_ALLOW_REGISTRATION};
     if (SUCCEEDED(SHOpenWithDialog(nullptr, &oa))) return L"";
   }
-  return L"Windows no pudo hacerlo con esta imagen.";
+  return say::windowsCannot();
 }
+
+HWND gHolder = nullptr;  // who holds the mouse in a hidden test
 
 }  // namespace
 
 bool gDry = false;
 
-namespace {
-HWND gHolder = nullptr;  // who holds the mouse in a hidden test
-}
 void holdMouse(HWND hwnd) {
   if (gDry) gHolder = hwnd;
   else SetCapture(hwnd);
@@ -290,7 +332,27 @@ void freeMouse(HWND hwnd) {
 void pointer(HCURSOR cursor) {
   if (!gDry) SetCursor(cursor);
 }
+UINT dpiOf(HWND hwnd) {
+  wchar_t percent[8];
+  if (gDry && GetEnvironmentVariableW(L"CHRONO2_SCALE", percent, 8)) return MulDiv(_wtoi(percent), 96, 100);
+  return hwnd ? GetDpiForWindow(hwnd) : GetDpiForSystem();
+}
+
 bool intrudes(HWND hwnd) { return hwnd && (GetForegroundWindow() == hwnd || GetCapture() == hwnd || IsWindowVisible(hwnd)); }
+
+void jobBegins() { gJobs++; }
+void jobEnds() { gJobs--; }
+
+void waitForJobs() {
+  const ULONGLONG began = GetTickCount64();
+  while (gJobs > 0 && GetTickCount64() - began < kJobsAtMostMs) {
+    // Windows tells every window of a new wallpaper, and OLE has one of this thread's: its messages are
+    // answered, or the job would wait for them.
+    MsgWaitForMultipleObjects(0, nullptr, FALSE, kJobsCheckMs, QS_ALLINPUT);
+    MSG msg;
+    while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) DispatchMessageW(&msg);
+  }
+}
 
 bool decodable(const std::wstring& ext) {
   static const wchar_t* list[] = {L"jpg", L"jpeg", L"jfif", L"png", L"webp", L"gif", L"bmp", L"tif", L"tiff"};
@@ -303,8 +365,46 @@ bool wallpaperable(const std::wstring& ext) { return ext != L"svg" && ext != L"a
 
 namespace {
 
+// The clipboard may be busy with another program for a moment: it is tried 20 times, 25 ms apart.
+constexpr int kClipboardTries = 20;
+constexpr DWORD kClipboardRetryMs = 25;
+
+// The pixels as a CF_DIBV5 (bottom-up, with alpha), for the programs that read no PNG; null when
+// there is no memory for it.
+HGLOBAL dibOf(const Pixels& px) {
+  HGLOBAL dib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + px.bgra.size());
+  if (!dib) return nullptr;
+  auto* head = static_cast<BITMAPV5HEADER*>(GlobalLock(dib));
+  memset(head, 0, sizeof *head);
+  head->bV5Size = sizeof *head;
+  head->bV5Width = LONG(px.w);
+  head->bV5Height = LONG(px.h);  // bottom-up
+  head->bV5Planes = 1;
+  head->bV5BitCount = 32;
+  head->bV5Compression = BI_BITFIELDS;
+  head->bV5RedMask = 0x00FF0000;
+  head->bV5GreenMask = 0x0000FF00;
+  head->bV5BlueMask = 0x000000FF;
+  head->bV5AlphaMask = 0xFF000000;
+  head->bV5CSType = LCS_sRGB;
+  head->bV5Intent = LCS_GM_IMAGES;
+  uint8_t* dst = reinterpret_cast<uint8_t*>(head + 1);
+  const size_t row = size_t(px.w) * 4;
+  for (UINT y = 0; y < px.h; y++) memcpy(dst + (px.h - 1 - y) * row, px.bgra.data() + y * row, row);
+  GlobalUnlock(dib);
+  return dib;
+}
+
+HGLOBAL globalCopy(const std::vector<uint8_t>& bytes) {
+  HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, bytes.size());
+  if (!mem) return nullptr;
+  memcpy(GlobalLock(mem), bytes.data(), bytes.size());
+  GlobalUnlock(mem);
+  return mem;
+}
+
 // Puts the pixels on the clipboard (on a worker).
-void copyPixels(HWND reply, const Pixels& px, const std::wstring& copied, const std::wstring& failed) {
+void putOnClipboard(HWND reply, const Pixels& px, const std::wstring& copied, const std::wstring& failed) {
   std::vector<uint8_t> png;
   if (!encode(px, GUID_ContainerFormatPng, png)) {
     post(reply, failed, L"");
@@ -315,35 +415,11 @@ void copyPixels(HWND reply, const Pixels& px, const std::wstring& copied, const 
     return;
   }
   // A PNG for the programs that read it (transparency kept), and a bitmap for the rest.
-  const size_t pixels = px.bgra.size();
-  HGLOBAL dib = GlobalAlloc(GMEM_MOVEABLE, sizeof(BITMAPV5HEADER) + pixels);
-  HGLOBAL pngMem = GlobalAlloc(GMEM_MOVEABLE, png.size());
+  HGLOBAL dib = dibOf(px);
+  HGLOBAL pngMem = globalCopy(png);
   bool ok = dib && pngMem;
-  if (ok) {
-    auto* head = static_cast<BITMAPV5HEADER*>(GlobalLock(dib));
-    memset(head, 0, sizeof *head);
-    head->bV5Size = sizeof *head;
-    head->bV5Width = LONG(px.w);
-    head->bV5Height = LONG(px.h);  // bottom-up
-    head->bV5Planes = 1;
-    head->bV5BitCount = 32;
-    head->bV5Compression = BI_BITFIELDS;
-    head->bV5RedMask = 0x00FF0000;
-    head->bV5GreenMask = 0x0000FF00;
-    head->bV5BlueMask = 0x000000FF;
-    head->bV5AlphaMask = 0xFF000000;
-    head->bV5CSType = LCS_sRGB;
-    head->bV5Intent = LCS_GM_IMAGES;
-    uint8_t* dst = reinterpret_cast<uint8_t*>(head + 1);
-    const size_t row = size_t(px.w) * 4;
-    for (UINT y = 0; y < px.h; y++) memcpy(dst + (px.h - 1 - y) * row, px.bgra.data() + y * row, row);
-    GlobalUnlock(dib);
-    memcpy(GlobalLock(pngMem), png.data(), png.size());
-    GlobalUnlock(pngMem);
-  }
-  // The clipboard may be busy with another program for a moment.
   bool opened = false;
-  for (int i = 0; ok && i < 20 && !(opened = OpenClipboard(nullptr) != FALSE); i++) Sleep(25);
+  for (int i = 0; ok && i < kClipboardTries && !(opened = OpenClipboard(nullptr) != FALSE); i++) Sleep(kClipboardRetryMs);
   if (opened) {
     EmptyClipboard();
     if (SetClipboardData(RegisterClipboardFormatW(L"PNG"), pngMem)) pngMem = nullptr;
@@ -357,28 +433,76 @@ void copyPixels(HWND reply, const Pixels& px, const std::wstring& copied, const 
   else post(reply, failed, L"");
 }
 
+// A file's name without its extension.
+std::wstring stemOf(const std::wstring& path) {
+  std::wstring stem = nameOf(path);
+  if (const size_t dot = stem.rfind(L'.'); dot != std::wstring::npos) stem.resize(dot);
+  return stem;
+}
+
+// Windows' save dialog opens in the folder of `source`.
+void startIn(IFileSaveDialog* dialog, const std::wstring& source) {
+  ComPtr<IShellItem> folder;
+  if (SUCCEEDED(SHCreateItemFromParsingName(folderOf(source).c_str(), nullptr, IID_PPV_ARGS(&folder))))
+    dialog->SetFolder(folder.Get());
+}
+
+// Shows Windows' save dialog: false when it was closed.
+bool chosenPath(IFileSaveDialog* dialog, HWND owner, std::wstring& dest) {
+  if (FAILED(dialog->Show(owner))) return false;
+  ComPtr<IShellItem> item;
+  wchar_t* chosen = nullptr;
+  if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen))) return false;
+  dest = chosen;
+  CoTaskMemFree(chosen);
+  return true;
+}
+
+// Where "Guardar fotograma" writes, from Windows' dialog: a PNG named after the video and the
+// second, in its folder. Empty when it was closed, or when it never came (which is told to `owner`).
+std::wstring pickFrameDest(HWND owner, const std::wstring& video, double at) {
+  const std::wstring source = plainPath(video);
+  const int second = int(at);
+  wchar_t moment[32];
+  swprintf_s(moment, L" %dm%02ds.png", second / 60, second % 60);
+  ComPtr<IFileSaveDialog> dialog;
+  if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
+    post(owner, say::noSaveDialog(), L"");
+    return L"";
+  }
+  const COMDLG_FILTERSPEC types[] = {{L"PNG", L"*.png"}};
+  dialog->SetTitle(say::saveFrameTitle());
+  dialog->SetFileName((stemOf(source) + moment).c_str());
+  dialog->SetFileTypes(1, types);
+  dialog->SetDefaultExtension(L"png");
+  startIn(dialog.Get(), source);
+  std::wstring dest;
+  chosenPath(dialog.Get(), owner, dest);
+  return dest;
+}
+
 }  // namespace
 
 void copyImage(HWND reply, const std::wstring& path) {
   if (gDry) {
     work([reply] {
       Sleep(600);
-      post(reply, L"", L"Imagen copiada.");
+      post(reply, L"", say::pictureCopied());
     });
     return;
   }
   work([=] {
     Pixels px;
     std::wstring error;
-    const std::wstring failed = L"No se pudo copiar la imagen.";
-    if (readPixels(path, 0, px, error)) copyPixels(reply, px, L"Imagen copiada.", failed);
+    const std::wstring failed = say::cannotCopyPicture();
+    if (readPixels(path, 0, px, error)) putOnClipboard(reply, px, say::pictureCopied(), failed);
     else post(reply, failed, L"");
   });
 }
 
 void copyFrame(HWND reply, std::unique_ptr<Frame> frame) {
   auto px = std::make_shared<Pixels>(Pixels{frame->width, frame->height, std::move(frame->bgra)});
-  work([=] { copyPixels(reply, *px, L"Fotograma copiado.", L"No se pudo copiar el fotograma."); });
+  work([=] { putOnClipboard(reply, *px, say::frameCopied(), say::cannotCopyFrame()); });
 }
 
 void saveFrame(HWND owner, const std::wstring& video, double at, std::unique_ptr<Frame> frame) {
@@ -388,31 +512,7 @@ void saveFrame(HWND owner, const std::wstring& video, double at, std::unique_ptr
     GetEnvironmentVariableW(L"CHRONO2_SAVE_FRAME", to, MAX_PATH);
     dest = to;
   } else {
-    const std::wstring source = plainPath(video);
-    std::wstring stem = nameOf(source);
-    if (const size_t dot = stem.rfind(L'.'); dot != std::wstring::npos) stem.resize(dot);
-    const int second = int(at);
-    wchar_t moment[32];
-    swprintf_s(moment, L" %dm%02ds.png", second / 60, second % 60);
-    ComPtr<IFileSaveDialog> dialog;
-    ComPtr<IShellItem> folder, item;
-    const COMDLG_FILTERSPEC types[] = {{L"PNG", L"*.png"}};
-    wchar_t* chosen = nullptr;
-    if (SUCCEEDED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-      dialog->SetTitle(L"Guardar fotograma");
-      dialog->SetFileName((stem + moment).c_str());
-      dialog->SetFileTypes(1, types);
-      dialog->SetDefaultExtension(L"png");
-      if (SUCCEEDED(SHCreateItemFromParsingName(folderOf(source).c_str(), nullptr, IID_PPV_ARGS(&folder))))
-        dialog->SetFolder(folder.Get());
-      if (SUCCEEDED(dialog->Show(owner)) && SUCCEEDED(dialog->GetResult(&item)) &&
-          SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen))) {
-        dest = chosen;
-        CoTaskMemFree(chosen);
-      }
-    } else {
-      post(owner, L"No se pudo abrir el diálogo para guardar.", L"");
-    }
+    dest = pickFrameDest(owner, video, at);
   }
   if (dest.empty()) return;
   auto px = std::make_shared<Pixels>(Pixels{frame->width, frame->height, std::move(frame->bgra)});
@@ -420,26 +520,27 @@ void saveFrame(HWND owner, const std::wstring& video, double at, std::unique_ptr
     std::wstring error;
     std::vector<uint8_t> png;
     if (sameOnDisk(video, dest)) {
-      error = L"Elegí otro nombre: Chrono no reemplaza el video.";
+      error = say::nameOfVideo();
     } else if (!encode(*px, GUID_ContainerFormatPng, png)) {
-      error = L"No se pudo leer el fotograma.";
+      error = say::cannotReadFrame();
     } else {
       // Written aside, then put in place.
-      const std::wstring temp = dest + L".chrono-tmp";
+      const std::wstring temp = dest + kTempSuffix;
       if (!writeFile(temp, png) ||
           !MoveFileExW(longPath(temp).c_str(), longPath(dest).c_str(), MOVEFILE_REPLACE_EXISTING)) {
-        error = L"No se pudo guardar el fotograma: " + winError(GetLastError());
+        error = say::with(say::cannotSaveFrame, winError(GetLastError()));
         DeleteFileW(longPath(temp).c_str());
       }
     }
-    post(owner, error, error.empty() ? L"Fotograma guardado." : L"");
+    post(owner, error, error.empty() ? say::frameSaved() : L"");
   });
 }
 
+namespace {
 
 // The files as Explorer hands them over (the shell's own data object: the list of files, their
 // shell ids and the rest it offers), so every program that takes files from Explorer takes these.
-static ComPtr<IDataObject> dataFor(const std::vector<std::wstring>& paths) {
+ComPtr<IDataObject> dataFor(const std::vector<std::wstring>& paths) {
   std::vector<PIDLIST_ABSOLUTE> ids;
   for (auto& p : paths) {
     PIDLIST_ABSOLUTE id = nullptr;
@@ -454,23 +555,115 @@ static ComPtr<IDataObject> dataFor(const std::vector<std::wstring>& paths) {
   return data;
 }
 
-// The picture that follows the mouse (premultiplied BGRA), and where in it the mouse is.
+// What the picture that follows the mouse shows: the thumbnail (premultiplied BGRA, w × h; none: a
+// plain card), how many files go, and the accent's colors for their count.
+struct DragLook {
+  UINT w = 0, h = 0;
+  const std::vector<uint8_t>* pixels = nullptr;
+  size_t count = 1;
+  D2D1_COLOR_F accent{}, onAccent{};
+};
+
+// The picture (premultiplied BGRA), and where in it the mouse is.
 struct DragPicture {
   UINT w = 0, h = 0;
   std::vector<uint8_t> pixels;
   POINT hot{};
 };
 
+constexpr float kDragCardRadius = 10;
+const D2D1_COLOR_F kDragCardPlain = rgba(236, 242, 247);  // a card with no photo, and the one behind
+
+// A shadow of a few soft steps, each a pixel larger and fainter as they add up.
+struct SoftShadow {
+  int steps;
+  float drop;   // how far below the box
+  float alpha;  // of each step
+};
+constexpr SoftShadow kDragCardShadow{6, 3, .045f}, kDragCountShadow{3, 2, .07f};
+
+// The picture's pieces, drawn once in memory.
+class DragPainter {
+ public:
+  explicit DragPainter(ID2D1DeviceContext* dc) : dc_(dc) { dc->CreateSolidColorBrush(D2D1::ColorF(0, 0), &brush_); }
+
+  void fill(const D2D1_RECT_F& r, float radius, D2D1_COLOR_F color) {
+    brush_->SetColor(color);
+    dc_->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush_.Get());
+  }
+  void shadow(const D2D1_RECT_F& r, float radius, const SoftShadow& s) {
+    for (int i = s.steps; i >= 1; i--)
+      fill(D2D1::RectF(r.left - i, r.top - i + s.drop, r.right + i, r.bottom + i + s.drop), radius + i, rgba(0, 0, 0, s.alpha));
+  }
+  // The light rim just inside a rounded box's edge.
+  void rim(const D2D1_RECT_F& r, float radius) {
+    brush_->SetColor(rgba(255, 255, 255, .9f));
+    dc_->DrawRoundedRectangle(
+        D2D1::RoundedRect(D2D1::RectF(r.left + .75f, r.top + .75f, r.right - .75f, r.bottom - .75f), radius - .75f, radius - .75f),
+        brush_.Get(), 1.5f);
+  }
+
+  // The thumbnail covering the card `r` (`box` its size), as a card's photo does; a plain card without one.
+  void photo(const D2D1_RECT_F& r, D2D1_SIZE_F box, const DragLook& look) {
+    const UINT w = look.w, h = look.h;
+    const float tw = box.width, th = box.height;
+    ComPtr<ID2D1Bitmap> thumb;
+    if (hasPhoto(look) && SUCCEEDED(dc_->CreateBitmap(
+                              D2D1::SizeU(w, h), look.pixels->data(), w * 4,
+                              D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &thumb))) {
+      const float k = std::max(tw / w, th / h);
+      ComPtr<ID2D1BitmapBrush1> picture;
+      dc_->CreateBitmapBrush(
+          thumb.Get(),
+          D2D1::BitmapBrushProperties1(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC),
+          D2D1::BrushProperties(1, D2D1::Matrix3x2F::Scale(k, k) *
+                                       D2D1::Matrix3x2F::Translation(r.left + (tw - w * k) / 2, r.top + (th - h * k) / 2)),
+          &picture);
+      fill(r, kDragCardRadius, rgba(255, 255, 255));
+      if (picture) dc_->FillRoundedRectangle(D2D1::RoundedRect(r, kDragCardRadius, kDragCardRadius), picture.Get());
+    } else {
+      fill(r, kDragCardRadius, kDragCardPlain);
+    }
+  }
+
+  // How many files go, in a pill of the accent over the card's top right corner.
+  void count(const D2D1_RECT_F& r, const DragLook& look) {
+    const std::wstring text = look.count > 99 ? L"99+" : std::to_wstring(look.count);
+    const float bh = 24, bw = std::max(bh, 14.f + 7.5f * text.size());
+    const D2D1_RECT_F b = D2D1::RectF(r.right - bw + 9, r.top - 9, r.right + 9, r.top - 9 + bh);
+    shadow(b, bh / 2, kDragCountShadow);
+    fill(b, bh / 2, look.accent);
+    rim(b, bh / 2);
+    ComPtr<IDWriteFactory> dwrite;
+    ComPtr<IDWriteTextFormat> format;
+    if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
+                                      reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))) &&
+        SUCCEEDED(dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
+                                           DWRITE_FONT_STRETCH_NORMAL, 13, L"es-AR", &format))) {
+      format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
+      format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
+      brush_->SetColor(look.onAccent);
+      dc_->DrawText(text.c_str(), UINT32(text.size()), format.Get(), D2D1::RectF(b.left, b.top - 1, b.right, b.bottom - 1), brush_.Get());
+    }
+  }
+
+  static bool hasPhoto(const DragLook& look) {
+    return look.w && look.h && look.pixels->size() >= size_t(look.w) * look.h * 4;
+  }
+
+ private:
+  ID2D1DeviceContext* dc_;
+  ComPtr<ID2D1SolidColorBrush> brush_;
+};
+
 // The thumbnail, 160 px at most either way, with the card's rounded corners, a light rim and a soft
 // shadow; several files show a second card behind it and how many they are, in the accent.
-static bool drawDragPicture(UINT w, UINT h, const std::vector<uint8_t>& pixels, size_t count, float scale,
-                            D2D1_COLOR_F accent, D2D1_COLOR_F onAccent, DragPicture& out) {
-  const bool photo = w && h && pixels.size() >= size_t(w) * h * 4;
+bool drawDragPicture(const DragLook& look, float scale, DragPicture& out) {
   float tw = 132, th = 96;
-  if (photo) {
-    const float k = 160.f / float(std::max(w, h));
-    tw = std::max(56.f, w * k);
-    th = std::max(56.f, h * k);
+  if (DragPainter::hasPhoto(look)) {
+    const float k = 160.f / float(std::max(look.w, look.h));
+    tw = std::max(56.f, look.w * k);
+    th = std::max(56.f, look.h * k);
   }
   const float pad = 18;  // room for the shadow, the card behind and the count
   out.w = UINT(std::ceil((tw + pad * 2) * scale));
@@ -488,75 +681,21 @@ static bool drawDragPicture(UINT w, UINT h, const std::vector<uint8_t>& pixels, 
       FAILED(wic->CreateBitmap(out.w, out.h, GUID_WICPixelFormat32bppPBGRA, WICBitmapCacheOnLoad, &bitmap)) ||
       FAILED(factory->CreateWicBitmapRenderTarget(bitmap.Get(), props, &target)) || FAILED(target.As(&dc)))
     return false;
-  ComPtr<ID2D1SolidColorBrush> brush;
-  dc->CreateSolidColorBrush(D2D1::ColorF(0, 0), &brush);
-  const auto fill = [&](const D2D1_RECT_F& r, float radius, D2D1_COLOR_F color) {
-    brush->SetColor(color);
-    dc->FillRoundedRectangle(D2D1::RoundedRect(r, radius, radius), brush.Get());
-  };
-  const auto card = [&](const D2D1_RECT_F& r) {
-    // (A shadow of a few soft steps: this is drawn once, in memory.)
-    for (int i = 6; i >= 1; i--)
-      fill(D2D1::RectF(r.left - i, r.top - i + 3, r.right + i, r.bottom + i + 3), 10.f + i, rgba(0, 0, 0, .045f));
-  };
+  DragPainter paint(dc.Get());
   dc->BeginDraw();
   dc->Clear(D2D1::ColorF(0, 0));
   dc->SetTransform(D2D1::Matrix3x2F::Scale(scale, scale));
   const D2D1_RECT_F r = D2D1::RectF(pad, pad, pad + tw, pad + th);
-  if (count > 1) {
+  if (look.count > 1) {
     const D2D1_RECT_F behind = D2D1::RectF(r.left + 7, r.top + 7, r.right + 7, r.bottom + 7);
-    card(behind);
-    fill(behind, 10, rgba(236, 242, 247));
-    brush->SetColor(rgba(255, 255, 255, .9f));
-    dc->DrawRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(behind.left + .75f, behind.top + .75f, behind.right - .75f, behind.bottom - .75f), 9.25f, 9.25f),
-        brush.Get(), 1.5f);
+    paint.shadow(behind, kDragCardRadius, kDragCardShadow);
+    paint.fill(behind, kDragCardRadius, kDragCardPlain);
+    paint.rim(behind, kDragCardRadius);
   }
-  card(r);
-  ComPtr<ID2D1Bitmap> thumb;
-  if (photo && SUCCEEDED(dc->CreateBitmap(
-                   D2D1::SizeU(w, h), pixels.data(), w * 4,
-                   D2D1::BitmapProperties(D2D1::PixelFormat(DXGI_FORMAT_B8G8R8A8_UNORM, D2D1_ALPHA_MODE_PREMULTIPLIED)), &thumb))) {
-    // It covers its box, as a card's photo does.
-    const float k = std::max(tw / w, th / h);
-    ComPtr<ID2D1BitmapBrush1> picture;
-    dc->CreateBitmapBrush(
-        thumb.Get(),
-        D2D1::BitmapBrushProperties1(D2D1_EXTEND_MODE_CLAMP, D2D1_EXTEND_MODE_CLAMP, D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC),
-        D2D1::BrushProperties(1, D2D1::Matrix3x2F::Scale(k, k) *
-                                     D2D1::Matrix3x2F::Translation(r.left + (tw - w * k) / 2, r.top + (th - h * k) / 2)),
-        &picture);
-    fill(r, 10, rgba(255, 255, 255));
-    if (picture) dc->FillRoundedRectangle(D2D1::RoundedRect(r, 10, 10), picture.Get());
-  } else {
-    fill(r, 10, rgba(236, 242, 247));
-  }
-  brush->SetColor(rgba(255, 255, 255, .9f));
-  dc->DrawRoundedRectangle(
-      D2D1::RoundedRect(D2D1::RectF(r.left + .75f, r.top + .75f, r.right - .75f, r.bottom - .75f), 9.25f, 9.25f), brush.Get(), 1.5f);
-  if (count > 1) {
-    const std::wstring text = count > 99 ? L"99+" : std::to_wstring(count);
-    const float bh = 24, bw = std::max(bh, 14.f + 7.5f * text.size());
-    const D2D1_RECT_F b = D2D1::RectF(r.right - bw + 9, r.top - 9, r.right + 9, r.top - 9 + bh);
-    for (int i = 3; i >= 1; i--)
-      fill(D2D1::RectF(b.left - i, b.top - i + 2, b.right + i, b.bottom + i + 2), bh / 2 + i, rgba(0, 0, 0, .07f));
-    fill(b, bh / 2, accent);
-    brush->SetColor(rgba(255, 255, 255, .9f));
-    dc->DrawRoundedRectangle(
-        D2D1::RoundedRect(D2D1::RectF(b.left + .75f, b.top + .75f, b.right - .75f, b.bottom - .75f), bh / 2 - .75f, bh / 2 - .75f),
-        brush.Get(), 1.5f);
-    ComPtr<IDWriteFactory> dwrite;
-    ComPtr<IDWriteTextFormat> format;
-    if (SUCCEEDED(DWriteCreateFactory(DWRITE_FACTORY_TYPE_SHARED, __uuidof(IDWriteFactory),
-                                      reinterpret_cast<IUnknown**>(dwrite.GetAddressOf()))) &&
-        SUCCEEDED(dwrite->CreateTextFormat(L"Segoe UI Variable Text", nullptr, DWRITE_FONT_WEIGHT_BOLD, DWRITE_FONT_STYLE_NORMAL,
-                                           DWRITE_FONT_STRETCH_NORMAL, 13, L"es-AR", &format))) {
-      format->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
-      format->SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER);
-      brush->SetColor(onAccent);
-      dc->DrawText(text.c_str(), UINT32(text.size()), format.Get(), D2D1::RectF(b.left, b.top - 1, b.right, b.bottom - 1), brush.Get());
-    }
-  }
+  paint.shadow(r, kDragCardRadius, kDragCardShadow);
+  paint.photo(r, {tw, th}, look);
+  paint.rim(r, kDragCardRadius);
+  if (look.count > 1) paint.count(r, look);
   if (FAILED(dc->EndDraw())) return false;
   out.pixels.resize(size_t(out.w) * out.h * 4);
   return SUCCEEDED(bitmap->CopyPixels(nullptr, out.w * 4, UINT(out.pixels.size()), out.pixels.data()));
@@ -564,7 +703,7 @@ static bool drawDragPicture(UINT w, UINT h, const std::vector<uint8_t>& pixels, 
 
 // A window of its own for the picture, over everything and through which the mouse passes, so
 // whatever is under it still gets the files.
-static HWND showDragPicture(const DragPicture& p) {
+HWND showDragPicture(const DragPicture& p) {
   static const ATOM made = [] {
     WNDCLASSW wc{};
     wc.lpfnWndProc = DefWindowProcW;
@@ -652,6 +791,8 @@ class DropSource final : public IDropSource {
   POINT hot_;
 };
 
+}  // namespace
+
 bool dragOut(HWND hwnd, const std::vector<std::wstring>& paths, UINT w, UINT h, const std::vector<uint8_t>& pixels,
              D2D1_COLOR_F accent, D2D1_COLOR_F onAccent) {
   logLine("drag: %zu files out, the first %s", paths.size(), paths.empty() ? "" : narrow(paths[0]).c_str());
@@ -660,7 +801,7 @@ bool dragOut(HWND hwnd, const std::vector<std::wstring>& paths, UINT w, UINT h, 
   if (!data) return false;
   DragPicture picture;
   HWND shown = nullptr;
-  if (drawDragPicture(w, h, pixels, paths.size(), GetDpiForWindow(hwnd) / 96.f, accent, onAccent, picture))
+  if (drawDragPicture({w, h, &pixels, paths.size(), accent, onAccent}, dpiOf(hwnd) / 96.f, picture))
     shown = showDragPicture(picture);
   ComPtr<IDropSource> source;
   source.Attach(new DropSource(shown, picture.hot));
@@ -684,7 +825,7 @@ int checkDragPicture(const std::wstring& png, const std::wstring& photo, size_t 
       for (int c = 0; c < 3; c++) pre[i + c] = uint8_t(pre[i + c] * pre[i + 3] / 255);
   }
   DragPicture picture;
-  if (!drawDragPicture(px.w, px.h, pre, count, scale, accent, onAccent, picture)) return 1;
+  if (!drawDragPicture({px.w, px.h, &pre, count, accent, onAccent}, scale, picture)) return 1;
   Pixels out;
   out.w = picture.w;
   out.h = picture.h;
@@ -743,7 +884,7 @@ int checkDrag(const std::wstring& report, const std::vector<std::wstring>& paths
 std::wstring copyPath(HWND owner, const std::wstring& path) {
   if (gDry) return L"";
   const std::wstring text = plainPath(path);
-  if (!OpenClipboard(owner)) return L"No se pudo copiar la ruta.";
+  if (!OpenClipboard(owner)) return say::cannotCopyPath();
   EmptyClipboard();
   bool ok = false;
   if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (text.size() + 1) * sizeof(wchar_t))) {
@@ -753,26 +894,31 @@ std::wstring copyPath(HWND owner, const std::wstring& path) {
     if (!ok) GlobalFree(mem);
   }
   CloseClipboard();
-  return ok ? L"" : L"No se pudo copiar la ruta.";
+  return ok ? L"" : say::cannotCopyPath();
 }
 
-// Windows' dialog for a copy of the photo, named after it and in its folder, in `ext`'s format first and
-// then the rest Chrono can write. False when it was closed, or with `error` when it never came.
-static bool pickDest(HWND owner, const std::wstring& path, const wchar_t* title, const std::wstring& suffix,
-                     const std::wstring& ext, std::wstring& dest, std::wstring& error) {
+namespace {
+
+// The name of a copy of the photo: its own with `suffix`, then `ext`.
+struct CopyName {
+  std::wstring suffix, ext;
+};
+
+// Windows' dialog for a copy of the photo, named after it and in its folder, in `name.ext`'s format
+// first and then the rest Chrono can write. False when it was closed, or with `error` when it never
+// came.
+bool pickDest(HWND owner, const std::wstring& path, const wchar_t* title, const CopyName& name, std::wstring& dest,
+              std::wstring& error) {
+  const std::wstring& ext = name.ext;
   const std::wstring source = plainPath(path);
-  std::wstring stem = nameOf(source);
-  if (const size_t dot = stem.rfind(L'.'); dot != std::wstring::npos) stem.resize(dot);
   ComPtr<IFileSaveDialog> dialog;
   if (FAILED(CoCreateInstance(CLSID_FileSaveDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) {
-    error = L"No se pudo abrir el diálogo para guardar.";
+    error = say::noSaveDialog();
     return false;
   }
   dialog->SetTitle(title);
-  dialog->SetFileName((stem + suffix + ext).c_str());
-  ComPtr<IShellItem> folder;
-  if (SUCCEEDED(SHCreateItemFromParsingName(folderOf(source).c_str(), nullptr, IID_PPV_ARGS(&folder))))
-    dialog->SetFolder(folder.Get());
+  dialog->SetFileName((stemOf(source) + name.suffix + ext).c_str());
+  startIn(dialog.Get(), source);
   struct Type {
     std::wstring name, spec, ext;
   };
@@ -792,30 +938,26 @@ static bool pickDest(HWND owner, const std::wstring& path, const wchar_t* title,
   dialog->SetFileTypes(UINT(specs.size()), specs.data());
   dialog->SetFileTypeIndex(1);
   dialog->SetDefaultExtension(ext.c_str());
-  if (FAILED(dialog->Show(owner))) return false;
-  ComPtr<IShellItem> item;
-  wchar_t* chosen = nullptr;
-  if (FAILED(dialog->GetResult(&item)) || FAILED(item->GetDisplayName(SIGDN_FILESYSPATH, &chosen))) return false;
-  dest = chosen;
-  CoTaskMemFree(chosen);
-  return true;
+  return chosenPath(dialog.Get(), owner, dest);
 }
 
-bool saveAs(HWND owner, const std::wstring& path, UINT width) {
+}  // namespace
+
+bool saveAs(HWND owner, std::wstring path, UINT width) {
   if (gDry) {
-    post(owner, L"", L"Imagen guardada.");
+    post(owner, L"", say::pictureSaved());
     return true;
   }
   const std::wstring ext = extensionOf(plainPath(path));
   std::wstring dest, error;
-  if (!pickDest(owner, path, width ? L"Guardar imagen con otro tamaño" : L"Guardar como",
-                width ? L" (" + std::to_wstring(width) + L" px)." : L" (copia).", ext, dest, error)) {
+  const CopyName name{width ? L" (" + std::to_wstring(width) + L" px)." : say::nameOfCopy(), ext};
+  if (!pickDest(owner, path, width ? say::saveResizedTitle() : say::saveAs(), name, dest, error)) {
     if (!error.empty()) post(owner, error, L"");
     return false;
   }
   work([owner, path, dest, width] {
     const std::wstring error = exportTo(path, dest, width);
-    post(owner, error, error.empty() ? L"Imagen guardada." : L"");
+    post(owner, error, error.empty() ? say::pictureSaved() : L"");
   });
   return true;
 }
@@ -829,7 +971,8 @@ bool pickCopy(HWND owner, const std::wstring& photo, std::wstring& dest, std::ws
   }
   // Its own format first; an AVIF, which the editor doesn't write, goes as a JPG.
   const std::wstring ext = extensionOf(plainPath(photo));
-  return pickDest(owner, photo, L"Guardar copia", L" (editada).", edit::writable(ext) ? ext : L"jpg", dest, error);
+  return pickDest(owner, photo, say::saveCopy(), {say::nameOfEditedCopy(), edit::writable(ext) ? ext : L"jpg"}, dest,
+                  error);
 }
 
 std::wstring print(const std::wstring& path) { return gDry ? L"" : shellVerb(path, L"print"); }
@@ -843,7 +986,42 @@ std::wstring defaultApps() {
   };
   // Chrono's own page there, by the name the installer registers, or the whole list.
   if (open(L"ms-settings:defaultapps?registeredAppUser=Chrono") || open(L"ms-settings:defaultapps")) return L"";
-  return L"Windows no pudo abrir sus aplicaciones predeterminadas.";
+  return say::noDefaultApps();
+}
+
+namespace {
+
+// The default value (or `name`) of a key the installer made, when it says something else. A key
+// that is not there stays that way.
+bool rewrite(const std::wstring& key, const wchar_t* name, const wchar_t* text) {
+  wchar_t now[128] = L"";
+  DWORD size = sizeof now;
+  if (RegGetValueW(HKEY_CURRENT_USER, key.c_str(), name, RRF_RT_REG_SZ, nullptr, now, &size)) return false;
+  if (!wcscmp(now, text)) return false;
+  const DWORD bytes = DWORD((wcslen(text) + 1) * sizeof(wchar_t));
+  return !RegSetKeyValueW(HKEY_CURRENT_USER, key.c_str(), name, REG_SZ, text, bytes);
+}
+
+}  // namespace
+
+void nameInWindows() {
+  if (gDry) return;
+  std::thread([] {
+    const std::wstring classes = L"Software\\Classes\\", own = L"Software\\UMA Applications\\Chrono\\Capabilities";
+    const wchar_t* description = L"ApplicationDescription";
+    for (auto& ext : mediaExtensions())
+      rewrite(classes + L"SystemFileAssociations\\." + ext + L"\\shell\\Chrono", nullptr, say::openWithChrono());
+    rewrite(own, description, say::whatChronoIs());
+    bool renamed = false;
+    const std::pair<const wchar_t*, const wchar_t*> kinds[] = {{L"UMA.Chrono.Image", say::chronoPicture()},
+                                                               {L"UMA.Chrono.Video", say::chronoVideo()}};
+    for (auto& [kind, text] : kinds) {
+      renamed |= rewrite(classes + kind, nullptr, text);
+      rewrite(classes + kind + L"\\Application", description, say::whatChronoIs());
+    }
+    // (Explorer keeps the types' names until it is told.)
+    if (renamed) SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, nullptr, nullptr);
+  }).detach();
 }
 
 namespace {
@@ -851,29 +1029,44 @@ namespace {
 // How Windows lays the wallpaper on each screen: whole with bands in the desktop's color («Ajustar»),
 // or filling it («Rellenar»), what the frame showed. Read by Windows as the wallpaper is set.
 void wallpaperStyle(bool whole) {
-  const wchar_t* style = whole ? L"6" : L"10";
+  const wchar_t* style = whole ? L"6" : L"10";  // WallpaperStyle's «Ajustar» and «Rellenar»
   RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"WallpaperStyle", REG_SZ, style,
                   DWORD((wcslen(style) + 1) * sizeof(wchar_t)));
   RegSetKeyValueW(HKEY_CURRENT_USER, L"Control Panel\\Desktop", L"TileWallpaper", REG_SZ, L"0", DWORD(2 * sizeof(wchar_t)));
+}
+
+bool setDesktopWallpaper(const std::wstring& file) {
+  return SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(file.c_str()),
+                               SPIF_UPDATEINIFILE | SPIF_SENDCHANGE) != FALSE;
+}
+
+// Two names taken in turns, so Windows never reads the one it has as the one it gets.
+std::wstring nextWallpaperFile(bool png) {
+  CreateDirectoryW(longPath(localDataFolder() + L"\\cache").c_str(), nullptr);
+  const std::wstring base = localDataFolder() + L"\\cache\\fondo-de-pantalla-";
+  const std::wstring ext = png ? L".png" : L".jpg";
+  wchar_t now[MAX_PATH] = {};
+  SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, now, 0);
+  return base + (std::wstring(now).find(L"fondo-de-pantalla-a") != std::wstring::npos ? L"b" : L"a") + ext;
 }
 
 }  // namespace
 
 void setWallpaper(HWND reply, const std::wstring& path) {
   if (gDry) {
-    post(reply, L"", L"Listo, ya es tu fondo de pantalla.");
+    post(reply, L"", say::wallpaperSet());
     return;
   }
   work([reply, path] {
     std::wstring file = plainPath(path);
     const std::wstring ext = extensionOf(file);
     if (!wallpaperable(ext)) {
-      post(reply, L"Windows no puede usar este formato como fondo.", L"");
+      post(reply, say::wallpaperFormat(), L"");
       return;
     }
     // Windows takes no WebP as wallpaper: a PNG of it in the cache.
     if (ext == L"webp") {
-      const std::wstring png = dataFolder(false) + L"\\cache\\fondo-de-pantalla.png";
+      const std::wstring png = nextWallpaperFile(true);
       const std::wstring error = exportTo(path, png, 0);
       if (!error.empty()) {
         post(reply, error, L"");
@@ -882,11 +1075,8 @@ void setWallpaper(HWND reply, const std::wstring& path) {
       file = png;
     }
     wallpaperStyle(true);
-    if (SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(file.c_str()),
-                              SPIF_UPDATEINIFILE | SPIF_SENDCHANGE))
-      post(reply, L"", L"Listo, ya es tu fondo de pantalla.");
-    else
-      post(reply, L"Windows no aceptó esta imagen como fondo de pantalla.", L"");
+    if (setDesktopWallpaper(file)) post(reply, L"", say::wallpaperSet());
+    else post(reply, say::wallpaperRefused(), L"");
   });
 }
 
@@ -907,46 +1097,89 @@ SIZE largestScreen() {
   return most;
 }
 
+// From the stored pixels to the screen: mirrored (EXIF), then turned clockwise by `quarters`.
+struct Turn {
+  bool mirror = false;
+  int quarters = 0;
+};
+
+// The turn of a photo with EXIF orientation `orientation` that the viewer turned `viewerTurn`
+// quarters clockwise.
+Turn turnOf(int orientation, int viewerTurn) {
+  static const int degrees[9] = {0, 0, 0, 180, 180, 270, 90, 90, 270};
+  static const bool mirrors[9] = {false, false, true, false, true, true, false, true, false};
+  const int at = orientation >= 1 && orientation <= 8 ? orientation : 1;
+  return {mirrors[at], ((degrees[at] / 90 + viewerTurn) % 4 + 4) % 4};
+}
+
+// A part of the stored photo, in fractions of it.
+struct Bounds {
+  double left, top, right, bottom;
+};
+
+// The part's corners back to the stored photo: turned back, then mirrored back.
+Bounds storedBounds(const WallPart& part, Turn turn) {
+  auto back = [&](double x, double y) {
+    for (int i = 0; i < turn.quarters; i++) {
+      const double nx = y, ny = 1 - x;  // a quarter turn counterclockwise
+      x = nx, y = ny;
+    }
+    if (turn.mirror) x = 1 - x;
+    return std::pair{x, y};
+  };
+  const auto [ax, ay] = back(part.x, part.y);
+  const auto [bx, by] = back(part.x + part.w, part.y + part.h);
+  return {std::clamp(std::min(ax, bx), 0.0, 1.0), std::clamp(std::min(ay, by), 0.0, 1.0),
+          std::clamp(std::max(ax, bx), 0.0, 1.0), std::clamp(std::max(ay, by), 0.0, 1.0)};
+}
+
+// Pixels cut out of the stored photo, as they are stored.
+struct Cut {
+  std::vector<uint8_t> bgra;
+  UINT w = 0, h = 0;
+};
+
+// Mirrored, then turned, pixel by pixel: it is a screen's worth at most.
+void mirrorAndTurn(const Cut& cut, Turn turn, Pixels& out) {
+  const UINT cw = cut.w, ch = cut.h;
+  const bool sideways = turn.quarters % 2 == 1;
+  out.w = sideways ? ch : cw;
+  out.h = sideways ? cw : ch;
+  out.bgra.resize(cut.bgra.size());
+  const auto* from = reinterpret_cast<const uint32_t*>(cut.bgra.data());
+  auto* to = reinterpret_cast<uint32_t*>(out.bgra.data());
+  for (UINT y = 0; y < ch; y++)
+    for (UINT x = 0; x < cw; x++) {
+      const UINT mx = turn.mirror ? cw - 1 - x : x;
+      UINT dx = mx, dy = y;
+      switch (turn.quarters) {
+        case 1: dx = ch - 1 - y, dy = mx; break;
+        case 2: dx = cw - 1 - mx, dy = ch - 1 - y; break;
+        case 3: dx = y, dy = cw - 1 - mx; break;
+      }
+      to[size_t(dy) * out.w + dx] = from[size_t(y) * cw + x];
+    }
+}
+
 // The part as it shows, read from the file: only the rows and columns it takes, at the size it
 // needs (a JPEG is scaled in its decoder), and only then turned upright and as the viewer had it.
 bool cutPart(const std::wstring& path, const WallPart& part, SIZE screen, Pixels& out, std::wstring& error) {
-  error = L"No se pudo leer la imagen.";
+  error = say::cannotReadPicture();
   IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
   ComPtr<IWICBitmapFrameDecode> frame;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
-      FAILED(decoder->GetFrame(0, &frame)))
-    return false;
+  if (!openFirstFrame(f, path, decoder, frame)) return false;
   UINT w = 0, h = 0;
   frame->GetSize(&w, &h);
   if (!w || !h) return false;
   GUID container{};
   decoder->GetContainerFormat(&container);
-  // From the stored pixels to the screen: mirrored (EXIF), then turned clockwise by `quarters`.
-  static const int degrees[9] = {0, 0, 0, 180, 180, 270, 90, 90, 270};
-  static const bool mirrors[9] = {false, false, true, false, true, true, false, true, false};
-  const int o = exifOrientation(frame.Get(), container);
-  const int at = o >= 1 && o <= 8 ? o : 1;
-  const bool mirror = mirrors[at];
-  const int quarters = ((degrees[at] / 90 + part.turn) % 4 + 4) % 4;
-  // The part's corners back to the stored photo, in fractions: turned back, then mirrored back.
-  auto back = [&](double x, double y) {
-    for (int i = 0; i < quarters; i++) {
-      const double nx = y, ny = 1 - x;  // a quarter turn counterclockwise
-      x = nx, y = ny;
-    }
-    if (mirror) x = 1 - x;
-    return std::pair{x, y};
-  };
-  const auto [ax, ay] = back(part.x, part.y);
-  const auto [bx, by] = back(part.x + part.w, part.y + part.h);
-  const double left = std::clamp(std::min(ax, bx), 0.0, 1.0), right = std::clamp(std::max(ax, bx), 0.0, 1.0);
-  const double top = std::clamp(std::min(ay, by), 0.0, 1.0), bottom = std::clamp(std::max(ay, by), 0.0, 1.0);
+  const Turn turn = turnOf(exifOrientation(frame.Get(), container), part.turn);
+  const Bounds b = storedBounds(part, turn);
   // Its size on the screen, and how much smaller it can be read: as large as the largest screen
   // shows it filled, never larger than it is.
-  const double pw = (right - left) * w, ph = (bottom - top) * h;
-  const bool sideways = quarters % 2 == 1;
+  const double pw = (b.right - b.left) * w, ph = (b.bottom - b.top) * h;
+  const bool sideways = turn.quarters % 2 == 1;
   const double shownW = sideways ? ph : pw, shownH = sideways ? pw : ph;
   if (shownW < 1 || shownH < 1) return false;
   const double k = std::min(1.0, std::max(screen.cx / shownW, screen.cy / shownH));
@@ -956,46 +1189,23 @@ bool cutPart(const std::wstring& path, const WallPart& part, SIZE screen, Pixels
     // Half the size or less: a JPEG comes smaller from its decoder first, much faster.
     if (sw * 2 <= w && sh * 2 <= h)
       if (auto lesser = reduced(f, frame, w, h, sw, sh)) source = lesser;
-    ComPtr<IWICBitmapScaler> scaler;
-    f->CreateBitmapScaler(&scaler);
-    if (FAILED(scaler->Initialize(source.Get(), sw, sh, WICBitmapInterpolationModeHighQualityCubic))) return false;
-    source = scaler;
+    source = scaled(f, source, sw, sh);
+    if (!source) return false;
   }
-  ComPtr<IWICFormatConverter> conv;
-  f->CreateFormatConverter(&conv);
-  if (FAILED(conv->Initialize(source.Get(), GUID_WICPixelFormat32bppBGRA, WICBitmapDitherTypeNone, nullptr, 0,
-                              WICBitmapPaletteTypeCustom)))
-    return false;
-  const INT x0 = INT(std::floor(left * sw)), y0 = INT(std::floor(top * sh));
-  const INT x1 = std::max(x0 + 1, std::min(INT(sw), INT(std::ceil(right * sw - 1e-6))));
-  const INT y1 = std::max(y0 + 1, std::min(INT(sh), INT(std::ceil(bottom * sh - 1e-6))));
+  source = toDisplay(frame.Get(), source.Get(), GUID_WICPixelFormat32bppBGRA);
+  if (!source) return false;
+  const INT x0 = INT(std::floor(b.left * sw)), y0 = INT(std::floor(b.top * sh));
+  const INT x1 = std::max(x0 + 1, std::min(INT(sw), INT(std::ceil(b.right * sw - 1e-6))));
+  const INT y1 = std::max(y0 + 1, std::min(INT(sh), INT(std::ceil(b.bottom * sh - 1e-6))));
   const WICRect rect{x0, y0, x1 - x0, y1 - y0};
-  if (uint64_t(rect.Width) * rect.Height * 4 > kLimit) {
-    error = L"La imagen es demasiado grande para esto.";
+  if (uint64_t(rect.Width) * rect.Height * 4 > kDecodeLimit) {
+    error = say::tooLargeForThis();
     return false;
   }
-  std::vector<uint8_t> cut(size_t(rect.Width) * rect.Height * 4);
-  if (FAILED(conv->CopyPixels(&rect, UINT(rect.Width) * 4, UINT(cut.size()), cut.data()))) return false;
-  // Mirrored, then turned, pixel by pixel: it is a screen's worth at most.
-  const UINT cw = UINT(rect.Width), ch = UINT(rect.Height);
-  out.w = sideways ? ch : cw;
-  out.h = sideways ? cw : ch;
-  out.bgra.resize(cut.size());
-  const auto* from = reinterpret_cast<const uint32_t*>(cut.data());
-  auto* to = reinterpret_cast<uint32_t*>(out.bgra.data());
-  for (UINT y = 0; y < ch; y++)
-    for (UINT x = 0; x < cw; x++) {
-      const UINT mx = mirror ? cw - 1 - x : x;
-      UINT dx = mx, dy = y;
-      switch (quarters) {
-        case 1: dx = ch - 1 - y, dy = mx; break;
-        case 2: dx = cw - 1 - mx, dy = ch - 1 - y; break;
-        case 3: dx = y, dy = cw - 1 - mx; break;
-      }
-      to[size_t(dy) * out.w + dx] = from[size_t(y) * cw + x];
-    }
-  out.opaque = true;
-  for (size_t i = 3; i < out.bgra.size() && out.opaque; i += 4) out.opaque = out.bgra[i] == 255;
+  Cut cut{std::vector<uint8_t>(size_t(rect.Width) * rect.Height * 4), UINT(rect.Width), UINT(rect.Height)};
+  if (FAILED(source->CopyPixels(&rect, UINT(rect.Width) * 4, UINT(cut.bgra.size()), cut.bgra.data()))) return false;
+  mirrorAndTurn(cut, turn, out);
+  out.opaque = allOpaque(out.bgra);
   error.clear();
   return true;
 }
@@ -1006,13 +1216,13 @@ void setWallpaperPart(HWND reply, const std::wstring& path, WallPart part, bool 
   wchar_t testTo[MAX_PATH] = {};
   const bool test = gDry && GetEnvironmentVariableW(L"CHRONO2_WALLPAPER_TO", testTo, MAX_PATH) > 0;
   if (gDry && !test) {
-    post(reply, L"", L"Listo, ya es tu fondo de pantalla.");
+    post(reply, L"", say::wallpaperSet());
     return;
   }
   const std::wstring dest = testTo;
   work([reply, path, part, whole, test, dest] {
     if (!wallpaperable(extensionOf(path))) {
-      post(reply, L"Windows no puede usar este formato como fondo.", L"");
+      post(reply, say::wallpaperFormat(), L"");
       return;
     }
     const auto started = std::chrono::steady_clock::now();
@@ -1027,31 +1237,19 @@ void setWallpaperPart(HWND reply, const std::wstring& path, WallPart part, bool 
     const bool png = test ? extensionOf(dest) == L"png" : !px.opaque;
     std::vector<uint8_t> bytes;
     if (!encode(px, png ? GUID_ContainerFormatPng : GUID_ContainerFormatJpeg, bytes)) {
-      post(reply, L"No se pudo preparar el fondo de pantalla.", L"");
+      post(reply, say::cannotPrepareWallpaper(), L"");
       return;
     }
-    // Two names taken in turns, so Windows never reads the one it has as the one it gets.
-    std::wstring file = dest;
-    if (!test) {
-      CreateDirectoryW(longPath(dataFolder(false) + L"\\cache").c_str(), nullptr);
-      const std::wstring base = dataFolder(false) + L"\\cache\\fondo-de-pantalla-";
-      const std::wstring ext = png ? L".png" : L".jpg";
-      wchar_t now[MAX_PATH] = {};
-      SystemParametersInfoW(SPI_GETDESKWALLPAPER, MAX_PATH, now, 0);
-      file = base + (std::wstring(now).find(L"fondo-de-pantalla-a") != std::wstring::npos ? L"b" : L"a") + ext;
-    }
+    const std::wstring file = test ? dest : nextWallpaperFile(png);
     if (!writeFile(file, bytes)) {
-      post(reply, L"No se pudo preparar el fondo de pantalla: " + winError(GetLastError()), L"");
+      post(reply, say::with(say::cannotPrepareWallpaperFor, winError(GetLastError())), L"");
       return;
     }
     logLine("fondo de pantalla: %ux%u en %lld ms", px.w, px.h,
             (long long)std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::steady_clock::now() - started).count());
     if (!test) wallpaperStyle(whole);
-    if (test || SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, const_cast<wchar_t*>(file.c_str()),
-                                      SPIF_UPDATEINIFILE | SPIF_SENDCHANGE))
-      post(reply, L"", L"Listo, ya es tu fondo de pantalla.");
-    else
-      post(reply, L"Windows no aceptó esta imagen como fondo de pantalla.", L"");
+    if (test || setDesktopWallpaper(file)) post(reply, L"", say::wallpaperSet());
+    else post(reply, say::wallpaperRefused(), L"");
   });
 }
 
@@ -1059,10 +1257,8 @@ bool imageSize(const std::wstring& path, UINT& width, UINT& height, std::wstring
   IWICImagingFactory* f = wicFactory();
   ComPtr<IWICBitmapDecoder> decoder;
   ComPtr<IWICBitmapFrameDecode> frame;
-  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(path).c_str(), nullptr, GENERIC_READ,
-                                                 WICDecodeMetadataCacheOnDemand, &decoder)) ||
-      FAILED(decoder->GetFrame(0, &frame)) || FAILED(frame->GetSize(&width, &height))) {
-    error = L"No se pudo leer la imagen.";
+  if (!openFirstFrame(f, path, decoder, frame) || FAILED(frame->GetSize(&width, &height))) {
+    error = say::cannotReadPicture();
     return false;
   }
   GUID container{};

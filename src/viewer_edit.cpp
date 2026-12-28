@@ -11,7 +11,6 @@
 #include "edit_files.h"
 #include "viewer_look.h"
 
-#include <cwctype>
 #include <thread>
 
 using edit::Crop;
@@ -19,21 +18,27 @@ using edit::Crop;
 namespace {
 
 constexpr float kRoom = 410;  // .viewer-shell.editing .viewer-workspace
-constexpr wchar_t kNoCard[] = L"No se pudo preparar el editor en esta computadora.";
-constexpr wchar_t kNoMemory[] = L"No hay memoria suficiente para editar esta imagen.";
+// .edit-tools, the column of bubbles as wide as its orb, and .edit-controls beside it.
+constexpr float kToolsLeft = 20, kControlsLeft = 86, kControlsWidth = 310;
+// A slider: its name, then its rail from 111 px on, 130 px long.
+constexpr float kRailLeft = 111, kRailWidth = 130;
+constexpr float kBallSide = 54;  // an effect's bubble
 
 // A worker with COM, as WIC needs; what it has to say goes to the viewer.
 template <class F>
 void work(HWND hwnd, std::unique_ptr<EditNews> news, F f) {
+  actions::jobBegins();
   std::thread([hwnd, f, raw = news.release()] {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     try {
       f(*raw);
     } catch (const std::bad_alloc&) {
-      raw->error = kNoMemory;
+      raw->error = say::noEditorMemory();
     }
     if (!PostMessageW(hwnd, WM_APP_EDIT, 0, reinterpret_cast<LPARAM>(raw))) delete raw;
+    releaseWic();
     CoUninitialize();
+    actions::jobEnds();
   }).detach();
 }
 
@@ -75,7 +80,8 @@ std::wstring textOf(int what, double v) {
   if (what != EditSlide::kStraighten) return (v > 0 ? L"+" : v < 0 ? L"−" : L"") + n;
   // Degrees, by halves.
   const double a = std::fabs(v);
-  return (v < 0 ? L"−" : L"") + std::to_wstring(int(a)) + (a != std::floor(a) ? L",5" : L"") + L"°";
+  const std::wstring half = a != std::floor(a) ? say::decimalMark() + std::wstring(L"5") : L"";
+  return (v < 0 ? L"−" : L"") + std::to_wstring(int(a)) + half + L"°";
 }
 
 Bubble bubble(Act act, int index, const char* icon, const wchar_t* tip) {
@@ -95,6 +101,9 @@ Bubble pill(Act act, int index, const char* icon, const wchar_t* text, float siz
   b.iconSize = 15;
   return b;
 }
+
+// Where a slider's rail takes the mouse: 11 px over and under it.
+RectF railGrip(const RectF& rail) { return {rail.x, rail.cy() - 11, rail.w, 22}; }
 
 // What the keys go through: the column, then the tool's controls.
 struct Stop {
@@ -148,18 +157,14 @@ void Viewer::askAbout() {
   work(hwnd_, newsOf(EditNews::About, request_, path), [path](EditNews& n) {
     n.original = edit::hasBackup(path);
     n.animated = edit::animated(path);
+    n.severalPages = edit::severalPages(path);
   });
 }
 
 void Viewer::startEditing() {
   if (editor_ || closing_ || !canEdit()) return;
   leaveCompare();
-  // A photo still on its way in lands.
-  if (flight_.active) {
-    flight_.active = false;
-    scrim_.set(1);
-    entered();
-  }
+  land();
   stopMotion();
   if (menu_.isOpen()) menu_.close();
   showOrder_ = false;
@@ -167,23 +172,24 @@ void Viewer::startEditing() {
   editor_ = std::make_shared<Editor>();
   Editor& e = *editor_;
   e.file = current_;
-  e.replaceable = edit::writable(current_.ext);
+  e.replaceable = edit::writable(current_.ext) && !severalPages_;
+  if (severalPages_) notify(say::editsFirstPage(), NoticeKind::Error);
   e.ticket = ++editTicket_;
   // A photo the viewer turned starts the edit turned.
   e.turnedBefore = rotation_;
   e.startTurn = ((rotation_ / 90) % 4 + 4) % 4;
-  e.tools = {bubble(Act::EditCrop, 0, "crop", L"Recortar"),
-             bubble(Act::EditLight, 1, "sun", L"Luz y color"),
-             bubble(Act::EditEffects, 2, "sparkles", L"Efectos"),
-             bubble(Act::Undo, 3, "undo_2", L"Deshacer (Ctrl+Z)"),
-             bubble(Act::Redo, 4, "redo_2", L"Rehacer (Ctrl+Y)"),
-             bubble(Act::Compare, 5, "columns_2", L"Comparar con la original")};
-  if (e.replaceable) e.tools.push_back(bubble(Act::SaveCopy, 6, "copy", L"Guardar copia (Ctrl+Mayús+S)"));
-  e.tools.push_back(bubble(Act::SaveEdit, 7, "check", e.replaceable ? L"Guardar (Ctrl+S)" : L"Guardar copia (Ctrl+S)"));
+  e.tools = {bubble(Act::EditCrop, 0, "crop", say::cropTool()),
+             bubble(Act::EditLight, 1, "sun", say::lightTool()),
+             bubble(Act::EditEffects, 2, "sparkles", say::effectsTool()),
+             bubble(Act::Undo, 3, "undo_2", say::undoTip()),
+             bubble(Act::Redo, 4, "redo_2", say::redoTip()),
+             bubble(Act::Compare, 5, "columns_2", say::compareOriginalTip())};
+  if (e.replaceable) e.tools.push_back(bubble(Act::SaveCopy, 6, "copy", say::saveCopyTip()));
+  e.tools.push_back(bubble(Act::SaveEdit, 7, "check", e.replaceable ? say::saveTip() : say::onlySaveCopyTip()));
   e.tools.back().orb = true;
-  e.tools.back().w = e.tools.back().h = 54;
+  e.tools.back().w = e.tools.back().h = kOrbSide;
   e.tools.back().iconSize = 24;
-  e.tools.push_back(bubble(Act::LeaveEdit, 8, "x", L"Salir del editor (Esc)"));
+  e.tools.push_back(bubble(Act::LeaveEdit, 8, "x", say::leaveEditorEscTip()));
   for (auto& b : e.tools) b.in.play(0, 1, 0.5, kSpring, b.index * 0.022 + 0.08);  // bub-in
   editTab(EditTab::Light);
   cinema_.go(onBlack() ? 1 : 0, 0.3, kEase);
@@ -204,7 +210,7 @@ void Viewer::startEditing() {
     Upright sample;
     if ((side > most && !smaller(most, p->shown)) || (side > 320 && !smaller(320, p->thumb)) ||
         !shrink(p->full, 256, 256, sample)) {
-      n.error = kNoMemory;
+      n.error = say::noEditorMemory();
       return;
     }
     p->lights = edit::automatic(sample.bgra.data(), size_t(sample.w) * sample.h);
@@ -221,6 +227,7 @@ void Viewer::dropEditor() {
   KillTimer(hwnd_, kTimerThumbs);
   hideTip();
   if (actions::holdsMouse(hwnd_)) actions::freeMouse(hwnd_);
+  ShutdownBlockReasonDestroy(hwnd_);  // (nothing is left to lose)
   editor_.reset();
   cinema_.go(onBlack() ? 1 : 0, 0.3, kEase);
   updateControls();
@@ -262,14 +269,28 @@ void Viewer::leaveEditing(std::function<void()> then, bool closing) {
   }
   hideTip();
   if (IsIconic(hwnd_)) ShowWindow(hwnd_, SW_RESTORE);
-  ask(L"¿Guardar los cambios?",
-      e.replaceable ? L"Si salís sin guardar, la foto queda como estaba."
-                    : L"Si salís sin guardar una copia, los cambios se pierden.",
-      {L"Cancelar", L"Descartar", e.replaceable ? L"Guardar" : L"Guardar copia…"}, 2, [this, go](int answer) {
+  ask(say::saveChangesAsk(),
+      e.replaceable ? say::leavingKeepsPhoto()
+                    : say::leavingLosesChanges(),
+      {say::cancel(), say::discard(), e.replaceable ? say::save() : say::saveCopyMore()}, 2, [this, go](int answer) {
         if (!editor_) return;
         if (answer == 1) go();
         else if (answer == 2) storeEdit(editor_->replaceable, go);
       });
+}
+
+// Windows asks whether the session may end (WM_QUERYENDSESSION; `how` is its lParam). Not while it would
+// lose the edit, or cut it short as it is written: Windows then shows why, and the question waits in the
+// viewer. When Windows cannot wait, nothing is held.
+bool Viewer::mayEndSession(LPARAM how) {
+  const bool unsaved = editor_ && !editor_->leaving && (editor_->saving || edit::changed(editor_->edit));
+  if (!unsaved || (how & ENDSESSION_CRITICAL)) {
+    ShutdownBlockReasonDestroy(hwnd_);
+    return true;
+  }
+  ShutdownBlockReasonCreate(hwnd_, say::unsavedPhoto());
+  if (dialog_.kind != DialogKind::Ask) leaveEditing([] {});  // (once, however many times Windows asks)
+  return false;
 }
 
 void Viewer::whenFree(std::function<void()> then) {
@@ -290,7 +311,7 @@ void Viewer::saveEdit(bool copy) {
   const bool replace = e.replaceable && !copy;
   // With nothing changed there is nothing to write over the photo.
   if (replace && !edit::changed(e.edit)) {
-    notify(L"No hay cambios para guardar.");
+    notify(say::nothingToSave());
     return;
   }
   storeEdit(replace, [this] { stopEditing(); });
@@ -306,20 +327,20 @@ void Viewer::storeEdit(bool replace, std::function<void()> then) {
   if (!replace && !actions::pickCopy(hwnd_, path, dest, error)) {
     // (Windows' dialog was closed, or never came.)
     e.saving = false;
-    if (!error.empty()) notify(error, 1);
+    if (!error.empty()) notify(error, NoticeKind::Error);
     dirty_ = true;
     return;
   }
   e.then = std::move(then);
   dropHeld();
-  notify(replace ? L"Guardando la foto…" : L"Preparando la copia…", 2);
+  notify(replace ? say::savingPhoto() : say::preparingCopy(), NoticeKind::Busy);
   const bool writes = !replace || mayWrite(path);
   auto news = newsOf(EditNews::Saved, e.ticket, path);
   news->original = replace;
   work(hwnd_, std::move(news), [photo = e.photo, edit = e.edit, path, dest, replace, writes](EditNews& n) {
     edit::Renderer renderer;
     Upright out;
-    n.error = renderer.init() ? renderer.full(photo->full, edit, out) : kNoCard;
+    n.error = renderer.init() ? renderer.full(photo->full, edit, out) : say::noEditorCard();
     if (n.error.empty() && writes) n.error = replace ? edit::replace(path, out) : edit::saveCopy(path, out, dest);
   });
 }
@@ -335,7 +356,7 @@ void Viewer::restoreOriginal(const std::wstring& path) {
 void Viewer::forget(const std::wstring& path) {
   std::erase_if(cache_, [&](auto& p) { return samePath(p->path, path); });
   std::erase_if(previews_, [&](auto& p) { return samePath(p->path, path); });
-  loader_.renew(path);
+  loader_->renew(path);
 }
 
 void Viewer::onEdit(EditNews* raw) {
@@ -346,14 +367,15 @@ void Viewer::onEdit(EditNews* raw) {
       if (n->ticket != request_ || !samePath(n->path, current_.path)) return;
       hasOriginal_ = n->original;
       animated_ = n->animated;
+      severalPages_ = n->severalPages;
       return;
     case EditNews::Opened: {
       if (!editor_ || editor_->ticket != n->ticket || editor_->leaving) return;
       Editor& e = *editor_;
       e.photo = n->photo;
-      if (n->error.empty() && !prepareEdit()) n->error = kNoCard;
+      if (n->error.empty() && !prepareEdit()) n->error = say::noEditorCard();
       if (!n->error.empty()) {
-        notify(n->error, 1);
+        notify(n->error, NoticeKind::Error);
         stopEditing();
         return;
       }
@@ -374,10 +396,10 @@ void Viewer::onEdit(EditNews* raw) {
       auto then = std::move(e.then);
       e.then = nullptr;
       if (!n->error.empty()) {
-        notify(n->error, 1);
+        notify(n->error, NoticeKind::Error);
         return;
       }
-      notify(n->original ? L"Foto guardada." : L"Copia guardada.");
+      notify(n->original ? say::photoSaved() : say::copySaved());
       if (n->original) {
         e.rewritten = true;
         hasOriginal_ = true;
@@ -391,10 +413,10 @@ void Viewer::onEdit(EditNews* raw) {
     }
     case EditNews::Restored:
       if (!n->error.empty()) {
-        notify(n->error, 1);
+        notify(n->error, NoticeKind::Error);
         return;
       }
-      notify(L"La foto volvió a ser la original.");
+      notify(say::originalIsBack());
       forget(n->path);
       refreshNeighbors();
       if (onWritten) onWritten();
@@ -465,7 +487,7 @@ void Viewer::editTab(EditTab tab) {
   };
   switch (tab) {
     case EditTab::Light:
-      e.pills = {pill(Act::Automatic, 0, "wand_sparkles", L"Automático")};
+      e.pills = {pill(Act::Automatic, 0, "wand_sparkles", say::automatic())};
       for (int i = 0; i < edit::kLights; i++) slide(i, i + 1);
       break;
     case EditTab::Effects:
@@ -475,9 +497,9 @@ void Viewer::editTab(EditTab tab) {
       break;
     case EditTab::Crop:
       for (int i = 0; i < edit::kRatios; i++)
-        e.pills.push_back(pill(Act(int(Act::Ratio0) + i), i, nullptr, edit::kRatioNames[i], 11.5f));
+        e.pills.push_back(pill(Act(int(Act::Ratio0) + i), i, nullptr, edit::ratioName(i), 11.5f));
       slide(EditSlide::kStraighten, 5);
-      e.pills.push_back(pill(Act::ResetCrop, 6, "refresh_ccw", L"Reiniciar"));
+      e.pills.push_back(pill(Act::ResetCrop, 6, "refresh_ccw", say::startOver()));
       e.cropIn.play(0, 1, 0.25, kEase);
       // The crop frame needs the whole photo still under it.
       stopMotion();
@@ -530,9 +552,11 @@ void Viewer::editAct(Act act) {
     leaveEditing([] {});
     return;
   }
-  if (act == Act::EditCrop) return editTab(EditTab::Crop);
-  if (act == Act::EditLight) return editTab(EditTab::Light);
-  if (act == Act::EditEffects) return editTab(EditTab::Effects);
+  if (act == Act::EditCrop || act == Act::EditLight || act == Act::EditEffects) {
+    const EditTab tab = act == Act::EditCrop ? EditTab::Crop : act == Act::EditLight ? EditTab::Light : EditTab::Effects;
+    if (tab != e.tab) editTab(tab);  // (the tool already open stays as it is)
+    return;
+  }
   // The rest waits for the photo, and for what is being written.
   if (!e.ready || e.saving) return;
   dropHeld();
@@ -690,8 +714,7 @@ bool Viewer::editDown(float x, float y, bool twice) {
     e.keptSlide = i;
     EditSlide& s = e.slides[i];
     const Range range = rangeOf(s.what);
-    // (its rail takes the mouse 11 px over and under)
-    if (!e.ready || e.saving || !RectF{s.rail.x, s.rail.cy() - 11, s.rail.w, 22}.contains(x, y)) return true;
+    if (!e.ready || e.saving || !railGrip(s.rail).contains(x, y)) return true;
     if (twice) {
       // A double click puts it back where it starts.
       setSlide(s.what, range.rest);
@@ -758,8 +781,7 @@ HCURSOR Viewer::editCursor() const {
   const Editor& e = *editor_;
   if (e.downSlide >= 0 || e.hotBall >= 0) return pointerFor(Pointer::Press, hwnd_);
   if (const int i = slideAt(mouseX_, mouseY_); i >= 0 && !e.grab) {
-    const RectF& r = e.slides[i].rail;
-    return pointerFor(RectF{r.x, r.cy() - 11, r.w, 22}.contains(mouseX_, mouseY_) ? Pointer::Press : Pointer::Normal, hwnd_);
+    return pointerFor(railGrip(e.slides[i].rail).contains(mouseX_, mouseY_) ? Pointer::Press : Pointer::Normal, hwnd_);
   }
   if (!e.grab && (hovered_ || overPanel(mouseX_, mouseY_))) return nullptr;
   if (HCURSOR c = handleCursor(e.grab ? e.grab->handle : cropAt(mouseX_, mouseY_))) return c;
@@ -821,7 +843,7 @@ void Viewer::focusKept() {
 // True when the key was the editor's.
 bool Viewer::editKey(WPARAM vk, bool repeat) {
   Editor& e = *editor_;
-  const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0;
+  const bool ctrl = ctrlDown(), shift = GetKeyState(VK_SHIFT) < 0;
   dirty_ = true;
   if (ctrl) {
     if (vk == 'Z') editAct(shift ? Act::Redo : Act::Undo);
@@ -887,16 +909,25 @@ bool Viewer::editKey(WPARAM vk, bool repeat) {
 // Where everything is
 
 void Viewer::layoutEdit() {
+  layoutEditTools();
+  sizeEditPills();
+  layoutEditControls();
+  placeCropFrame();
+  settleEditControls();
+}
+
+// .edit-tools: 8 px between the bubbles of a group, 16 between groups, in the middle of the side;
+// and each one's state.
+void Viewer::layoutEditTools() {
   Editor& e = *editor_;
   const float H = gfx_.heightDip();
-  // .edit-tools: 8 px between the bubbles of a group, 16 between groups, in the middle of the side.
   float h = 0;
   const Act last = e.replaceable ? Act::SaveCopy : Act::SaveEdit;  // the last group's first
   for (int pass = 0; pass < 2; pass++) {
     float y = pass ? std::round((H - h) / 2) : 0;
     for (auto& b : e.tools) {
       if (b.act != Act::EditCrop) y += b.act == Act::Undo || b.act == last ? 16 : 8;
-      b.rect = {20 + (54 - b.w) / 2, y, b.w, b.h};
+      b.rect = {kToolsLeft + (kOrbSide - b.w) / 2, y, b.w, b.h};
       y += b.h;
     }
     h = y;
@@ -914,14 +945,24 @@ void Viewer::layoutEdit() {
       default: break;
     }
   }
+}
+
+// The pills as wide as their label, and their state.
+void Viewer::sizeEditPills() {
+  Editor& e = *editor_;
   for (auto& b : e.pills) {
     b.h = b.textSize < 12 ? 32.f : 34.f;
     b.w = 2 * (b.textSize < 12 ? 13 : 15) + gfx_.textWidth(b.text, b.textSize, Weight::Semibold) + (b.icon ? 15 + 6 : 0);
     if (b.act == Act::ResetCrop) b.disabled = !reshaped();
     if (b.act >= Act::Ratio0 && b.act <= Act::Ratio4) b.selected = int(e.edit.ratio) == int(b.act) - int(Act::Ratio0);
   }
-  // .edit-controls: 310 px wide beside the column, 8 between its rows.
-  const float x = 86, w = 310;
+}
+
+// .edit-controls: beside the column, 8 px between its rows, in the middle of the side.
+void Viewer::layoutEditControls() {
+  Editor& e = *editor_;
+  const float H = gfx_.heightDip();
+  const float x = kControlsLeft, w = kControlsWidth;
   float total = 0;
   for (int pass = 0; pass < 2; pass++) {
     float y = pass ? std::round((H - total) / 2) : 0;
@@ -934,7 +975,7 @@ void Viewer::layoutEdit() {
     };
     auto slide = [&](EditSlide& s) {
       s.r = {x, row(38), w, 38};
-      s.rail = {x + 111, s.r.cy() - 3, 130, 6};
+      s.rail = {x + kRailLeft, s.r.cy() - 3, kRailWidth, 6};
     };
     switch (e.tab) {
       case EditTab::Light: {
@@ -961,7 +1002,7 @@ void Viewer::layoutEdit() {
         for (int i = 0; i < int(e.balls.size()); i++) {
           EditBall& b = e.balls[i];
           b.r = {x + (i % 3) * (cell + 6), at + (i / 3) * 91, cell, 77};
-          b.ball = {std::round(b.r.cx() - 27), b.r.y + 1, 54, 54};
+          b.ball = {std::round(b.r.cx() - kBallSide / 2), b.r.y + 1, kBallSide, kBallSide};
         }
         for (auto& s : e.slides) slide(s);
         break;
@@ -970,7 +1011,11 @@ void Viewer::layoutEdit() {
     total = y - top;
     e.controls = {x, top, w, total};
   }
-  // The crop frame over the photo, its lines on whole pixels.
+}
+
+// The crop frame over the photo, its lines on whole pixels.
+void Viewer::placeCropFrame() {
+  Editor& e = *editor_;
   e.stage = photoBox();
   const float s = gfx_.scale();
   auto snap = [s](double v) { return float(std::round(v * s) / s); };
@@ -979,8 +1024,11 @@ void Viewer::layoutEdit() {
   e.frame.y = snap(e.stage.y + c.y * e.stage.h);
   e.frame.w = snap(e.stage.x + (c.x + c.w) * e.stage.w) - e.frame.x;
   e.frame.h = snap(e.stage.y + (c.y + c.h) * e.stage.h) - e.frame.y;
+}
 
-  // Each control's state: the keys' focus, the mouse, pressed.
+// Each control's state: the keys' focus, the mouse, pressed.
+void Viewer::settleEditControls() {
+  Editor& e = *editor_;
   const auto stops = stopsOf(e);
   for (size_t i = 0; i < stops.size(); i++) {
     const bool focused = focus_ == kFocusEdit + int(i);
@@ -1033,7 +1081,7 @@ void Viewer::drawEdit(double t) {
   dc->SetTransform(D2D1::Matrix3x2F::Identity());
   if (!oversized_) {
     // The photo's own shadow (drawPhoto).
-    const BoxShadow shadows[2] = {{0, 5, 12, 0, rgba(0, 0, 0, 0.4f)}, {0, 16, 34, 0, rgba(0, 0, 0, 0.55f)}};
+    const BoxShadow shadows[2] = {kPhotoShadow, kHeldShadow};
     ComPtr<ID2D1Effect> fit, fx;
     if (photo_ && photo_->alpha) {
       dc->CreateEffect(CLSID_D2D12DAffineTransform, &fit);
@@ -1114,9 +1162,9 @@ void Viewer::drawCropFrame(const RectF& o, const RectF& f, const edit::Crop& c, 
   for (const float x : {p.x - 4, r + 4 - 3})
     for (const float y : {p.y - 4, b + 4 - 21}) bars.push_back({x, y, 3, 21});
   bars.push_back({cx - 10, p.y - 2, 20, 3});
-  bars.push_back({cx - 10, b - 2, 20, 3});
+  bars.push_back({cx - 10, b - 1, 20, 3});
   bars.push_back({p.x - 2, cy - 10, 3, 20});
-  bars.push_back({r - 2, cy - 10, 3, 20});
+  bars.push_back({r - 1, cy - 10, 3, 20});
   for (auto& bar : bars)
     gfx_.draw(gfx_.shadows({bar.w, bar.h, 0}, {{0, 1, 2, 0, rgba(0, 0, 0, .5f)}}), bar.x, bar.y, in);
   for (auto& bar : bars) fill(bar.x, bar.y, bar.right(), bar.bottom(), kWhite);
@@ -1140,9 +1188,9 @@ void Viewer::drawSlide(const EditSlide& s, double t) {
                      gfx_.linear({0, 0, s.r.w, s.r.h}, 160, {{0, P.selA}, {1, P.selB}}, opacity * focus).Get());
   }
   dc->SetTransform(world);
-  const wchar_t* label = s.what == EditSlide::kStraighten  ? L"Enderezar"
-                         : s.what == EditSlide::kIntensity ? edit::kEffectNames[editor_->chosen]
-                                                           : edit::kLightNames[s.what];
+  const wchar_t* label = s.what == EditSlide::kStraighten  ? say::straighten()
+                         : s.what == EditSlide::kIntensity ? edit::kEffectNames[editor_->chosen]()
+                                                           : edit::kLightNames[s.what]();
   const Baked name = gfx_.text(label, 12, Weight::Semibold, P.ink, true);
   const Baked number = gfx_.text(textOf(s.what, value), 12, Weight::Semibold, P.ink, true, true);
   gfx_.draw(name, s.r.x + 17, std::round(s.r.cy() - name.h / 2), opacity);
@@ -1196,7 +1244,7 @@ void Viewer::drawBall(int i, double t) {
   const RectF& r = b.ball;
   const auto world = D2D1::Matrix3x2F::Translation(r.x, r.y) * D2D1::Matrix3x2F::Scale(size, size, {r.cx(), r.cy()}) * enter;
   dc->SetTransform(world);
-  const Shape shape{54, 54, 27};
+  const Shape shape{kBallSide, kBallSide, kBallSide / 2};
   gfx_.draw(gfx_.shadows(shape, P.outer), 0, 0, opacity);
   if (on * (1 - glow) > .01f) gfx_.draw(gfx_.shadows(shape, {{0, 0, 12, 2, P.glow}}), 0, 0, opacity * on * (1 - glow));
   if (glow > .01f) gfx_.draw(gfx_.shadows(shape, {{0, 0, 18, 4, P.glow}}), 0, 0, opacity * glow);
@@ -1223,8 +1271,8 @@ void Viewer::drawBall(int i, double t) {
   dc->FillEllipse(D2D1::Ellipse({shine.cx(), shine.cy()}, shine.w / 2, shine.h / 2),
                   gfx_.linear(shine, 180, {{0, rgba(255, 255, 255, P.shine)}, {1, rgba(255, 255, 255, 0)}}, opacity).Get());
   dc->SetTransform(enter);
-  const Baked name = gfx_.text(edit::kEffectNames[i], 10.5f, Weight::Semibold, P.ink, true);
-  gfx_.draw(name, std::round(b.r.cx() - name.w / 2), std::round(b.r.y + 1 + 54 + 7 + (14 - name.h) / 2), opacity);
+  const Baked name = gfx_.text(edit::kEffectNames[i](), 10.5f, Weight::Semibold, P.ink, true);
+  gfx_.draw(name, std::round(b.r.cx() - name.w / 2), std::round(b.r.y + 1 + kBallSide + 7 + (14 - name.h) / 2), opacity);
   dc->SetTransform(D2D1::Matrix3x2F::Identity());
 }
 
@@ -1269,7 +1317,7 @@ void Viewer::layoutAsk() {
   text->SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP);
   DWRITE_TEXT_METRICS m{};
   text->GetMetrics(&m);
-  const float h = 47 + 27 + 8 + std::ceil(m.height) + 16 + 34 + 31;
+  const float h = 31 + 27 + 8 + std::ceil(m.height) + 16 + 34 + 31;
   dialog_.r = {std::round((W - w) / 2), std::round((H - h) / 2), w, h};
   // From the right, the main one last.
   dialog_.buttons.resize(dialog_.answers.size());
@@ -1331,10 +1379,10 @@ void Viewer::drawAsk(double t) {
   drawGlassPanel(r, 12, opacity, D2D1::Matrix3x2F::Translation(r.x, r.y) * world);
   dc->SetTransform(world);
   const Baked title = gfx_.text(dialog_.title, 20, Weight::Semibold, P.ink, true);
-  gfx_.draw(title, r.x + 31, r.y + 47 + std::round((27 - title.h) / 2), opacity);
+  gfx_.draw(title, r.x + 31, r.y + 31 + std::round((27 - title.h) / 2), opacity);
   const Baked text = gfx_.text(dialog_.text, 12, Weight::Regular, P.muted, true, false, r.w - 62,
                                DWRITE_TEXT_ALIGNMENT_LEADING, 16);
-  gfx_.draw(text, r.x + 31, r.y + 47 + 27 + 8, opacity);
+  gfx_.draw(text, r.x + 31, r.y + 31 + 27 + 8, opacity);
   for (int i = 0; i < int(dialog_.buttons.size()); i++) {
     const RectF& b = dialog_.buttons[i];
     const bool main = i + 1 == int(dialog_.buttons.size()), focused = dialog_.keyed && dialog_.on == i;
@@ -1345,7 +1393,7 @@ void Viewer::drawAsk(double t) {
       gfx_.draw(gfx_.shadows(shape, {{0, 0, 18, 4, P.glow}}), 0, 0, opacity);
       dc->SetTransform(world);
     }
-    drawPill(b, dialog_.answers[i], main, float(dialog_.hover[i].value(t)), opacity);
+    drawPillGlass(b, main, float(dialog_.hover[i].value(t)), opacity);
     if (focused && !main) {
       const Shape shape{b.w, b.h, b.h / 2};
       dc->SetTransform(D2D1::Matrix3x2F::Translation(b.x, b.y) * world);
@@ -1353,6 +1401,7 @@ void Viewer::drawAsk(double t) {
                        gfx_.linear({0, 0, b.w, b.h}, 160, {{0, P.selA}, {1, P.selB}}, opacity).Get());
       dc->SetTransform(world);
     }
+    drawPillLabel(b, dialog_.answers[i], main, opacity);
   }
   dc->SetTransform(D2D1::Matrix3x2F::Identity());
 }

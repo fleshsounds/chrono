@@ -55,6 +55,11 @@ std::wstring subtitleFileName(const std::wstring& video, const std::wstring& fil
 std::wstring rateName(double rate);
 
 struct VideoCore;
+namespace mpv {
+struct Event;
+struct EventProperty;
+struct Node;
+}  // namespace mpv
 
 class Player {
  public:
@@ -104,8 +109,9 @@ class Player {
   // The last frame, and whether it changed since the last time (the device's own copy).
   ID2D1Bitmap1* frame(Gfx& gfx);
   void deviceLost();
-  // The next load is this same video again: its speed, audio and subtitles go on.
-  void keep() { kept_ = ready_; }
+  // The next load is this same video again: its speed, audio and subtitles go on (also when it was
+  // being loaded again already, and was not ready yet).
+  void keep() { kept_ = ready_ || again_; }
 
   std::function<void()> onReady;                           // the first frame is there
   std::function<void(const std::wstring& reason)> onFailed;  // it cannot play
@@ -122,6 +128,12 @@ class Player {
   double waitingSince = 0;  // since when it waits for the file, or 0
   std::vector<VideoTrack> tracks;
   std::vector<VideoChapter> chapters;
+  // For the tests: of the engine's frames, those drawn, those the window showed, and those mpv dropped
+  // for coming late or did not decode.
+  struct FrameCounts {
+    int64_t drawn = 0, shown = 0, late = 0, undecoded = 0;
+  };
+  FrameCounts frameCounts() const;
   const VideoTrack* video() const;
   const VideoTrack* audio() const;  // the one that plays
   std::vector<const VideoTrack*> tracksOf(const wchar_t* type) const;
@@ -134,13 +146,46 @@ class Player {
 
  private:
   void startCore(Gfx& gfx);
+  void letCoreGo();
+  void readSound();
+  void findSubtitleFiles();
   void openFile();
   void command(std::initializer_list<const char*> args);
   void set(const char* name, double value);
   void set(const char* name, bool value);
   void set(const char* name, const char* value);
   void property(const char* name, int format, void* data);
+  void sendVolume();
   void saveSound();
+  void fail(const wchar_t* reason);  // it cannot play: the window is told why
+
+  // What drain makes of each of mpv's events. Gone: the video on show went with it (another took
+  // its place, or none did), so the events left are not read.
+  enum class Heard { Nothing, Changed, Gone };
+  void watch();
+  bool mine(const mpv::Event& e) const;  // a reply to the current load
+  Heard hear(const mpv::Event& e);
+  Heard commandDone(const mpv::Event& e);
+  Heard fileEnded(const mpv::Event& e);
+  void fileLoaded();
+  void playbackRestarted();
+  void askPicture();       // its size, once mpv has its first frame
+  Heard pictureMissing();  // it has none: it is asked for again, and in the end the video cannot play
+  Heard propertyRead(const mpv::Event& e);
+  void durationRead(double seconds);
+  bool tracksRead(const mpv::Node& list);  // false: there is no video in it
+  void chaptersRead(const mpv::Node& list);
+  bool videoParamsRead(const mpv::Node& params);  // false: there is no picture
+  Heard propertyChanged(const mpv::EventProperty& p);
+  Heard numberChanged(const std::string& name, double value);
+  Heard flagChanged(const std::string& name, bool value);
+  Heard reachedEnd();
+
+  // With the core's mutex held: the frame it drew last becomes the one on show.
+  void takeFrame(Gfx& gfx);
+  void uploadFrame(Gfx& gfx);
+  void openSharedFrame(Gfx& gfx);
+
   void chooseSubtitle();  // at the start, once the tracks and the files are known
   void applySubtitle();
   void askFrame();
@@ -159,9 +204,11 @@ class Player {
   uint64_t awaited_ = 0;    // the frame that makes it ready
   bool paused_ = true;
   double seeking_ = 0;      // when the last seek went, until mpv gets there: its times wait
+  double lastTime_ = 0;     // the last time mpv gave, also while `time` does not follow it
+  double pictureDue_ = 0;   // until when a picture that is missing is waited for, or 0
   bool soundRead_ = false;
   int64_t audioId_ = 0;
-  bool kept_ = false;
+  bool kept_ = false, again_ = false;  // the next load goes on from this one, and the current one from the last
   bool tracksKnown_ = false, filesKnown_ = false, chosen_ = false;
   bool inPicture_ = false;
   int place_ = 100;

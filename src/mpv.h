@@ -15,6 +15,7 @@ enum EventId {
   kShutdown = 1,
   kGetPropertyReply = 3,
   kSetPropertyReply = 4,
+  kCommandReply = 5,
   kStartFile = 6,
   kEndFile = 7,
   kFileLoaded = 8,
@@ -62,9 +63,10 @@ struct EventProperty {
   void* data;
 };
 struct EventEndFile {
-  int reason;  // 0 the end, 2 stopped, 3 quit, 4 an error, 5 redirected
+  int reason;  // 0 the end, 2 stopped, 3 quit, 4 an error (kEndedByError), 5 redirected
   int error;
 };
+constexpr int kEndedByError = 4;
 struct RenderParam {
   int type;
   void* data;
@@ -104,10 +106,8 @@ const Api* api();
 // mpv, no scripts, no network, no window of its own) and `more`; null when it cannot start.
 Handle* open(std::initializer_list<std::pair<const char*, const char*>> more);
 
-extern const wchar_t* kMissing;  // "Falta el motor de video de Chrono. Reinstalá la aplicación."
 
 // What a map of properties holds under a key.
-const Node* find(const Node& map, const char* key);
 std::wstring text(const Node& map, const char* key);
 double number(const Node& map, const char* key, double none = 0);
 bool flag(const Node& map, const char* key);

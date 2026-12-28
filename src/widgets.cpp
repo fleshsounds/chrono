@@ -1,13 +1,38 @@
 // The shared menu and text field (widgets.h).
 #include "widgets.h"
 
+#include <imm.h>
+
 namespace {
 
 D2D1::Matrix3x2F around(float cx, float cy, float scale) {
   return D2D1::Matrix3x2F::Scale(scale, scale, {cx, cy});
 }
 
-bool space(wchar_t c) { return iswspace(c) || iswpunct(c); }
+// Where Ctrl+← and Ctrl+→ stop: between a word and the spaces or signs around it.
+bool wordBreak(wchar_t c) { return iswspace(c) || iswpunct(c); }
+
+// .context-menu: at least 220 px wide, a 1 px border and 6 px of padding (`kMenuInset`) around
+// 30 px rows; a divider adds 9 px over its row. A row is 10 px, the icon (15), 10 px, the label,
+// its keys 16 px after it, a submenu's chevron (14) 10 px after, and 10 px.
+constexpr float kMenuMinWidth = 220, kMenuInset = 7, kRowHeight = 30, kDividerGap = 9;
+constexpr float kRowPad = 10, kIconSize = 15, kKeysGap = 16, kChevronSize = 14;
+constexpr float kScrollLane = 8;    // added to a panel that scrolls, for its capsule
+constexpr float kScreenMargin = 8;  // the least room between a menu and the window's edge
+constexpr float kSubOverlap = 2;    // how far a submenu lies over its parent's edge
+// How long the mouse rests on an item before its submenu opens, or another one closes (ms).
+constexpr UINT kOpenSubWait = 120, kCloseSubWait = 220;
+// The caret's blink: shown, then hidden, this long each (seconds).
+constexpr double kCaretBlink = 0.53;
+
+// A menu's label cut with "…" to be no wider than `room`.
+std::wstring cutLabel(Gfx& gfx, const std::wstring& label, float room) {
+  auto l = gfx.layout(label, 12, Weight::Regular);
+  BOOL trailing = FALSE, inside = FALSE;
+  DWRITE_HIT_TEST_METRICS m{};
+  l->HitTestPoint(std::max(0.f, room - gfx.textWidth(L"…", 12, Weight::Regular)), 6, &trailing, &inside, &m);
+  return label.substr(0, m.textPosition) + L"…";
+}
 
 }  // namespace
 
@@ -17,21 +42,23 @@ bool space(wchar_t c) { return iswspace(c) || iswpunct(c); }
 MenuPanel PopupMenu::make(Gfx& gfx, std::vector<MenuItem> items) const {
   MenuPanel p;
   p.items = std::move(items);
-  // .context-menu: at least 220 px, a 1 px border and 6 px of padding around 30 px rows (a
-  // divider adds 9 px over its row); a row is 10 px, the icon (15), 10 px, the label, its keys
-  // 16 px after it, a submenu's chevron (14) 10 px after, and 10 px.
-  float w = 220, h = 14;
-  for (auto& it : p.items) {
-    float row = 10 + 15 + 10 + gfx.textWidth(it.label, 12, Weight::Regular) + 10;
-    if (!it.keys.empty()) row += 16 + gfx.textWidth(it.keys, 10, Weight::Regular);
-    if (!it.items.empty()) row += 10 + 14;
-    w = std::max(w, std::ceil(14 + row));
-    h += 30 + (it.divider ? 9 : 0);
-  }
+  float w = kMenuMinWidth, h = 2 * kMenuInset;
+  for (auto& it : p.items) h += kRowHeight + (it.divider ? kDividerGap : 0);
   // A long one (the subtitles of a film) is as tall as the window lets it and scrolls.
   p.full = h;
-  h = std::min(h, gfx.heightDip() - 16);
-  if (h < p.full) w += 8;
+  h = std::min(h, gfx.heightDip() - 2 * kScreenMargin);
+  const float lane = h < p.full ? kScrollLane : 0;
+  const float widest = gfx.widthDip() - 2 * kScreenMargin - lane;
+  for (auto& it : p.items) {
+    float rest = 2 * kMenuInset + kRowPad + kIconSize + kRowPad + kRowPad;
+    if (!it.keys.empty()) rest += kKeysGap + gfx.textWidth(it.keys, 10, Weight::Regular);
+    if (!it.items.empty()) rest += kRowPad + kChevronSize;
+    // Nor is it wider than the window: a label too long for it is cut.
+    if (std::ceil(rest + gfx.textWidth(it.label, 12, Weight::Regular)) > widest)
+      it.label = cutLabel(gfx, it.label, widest - rest);
+    w = std::max(w, std::ceil(rest + gfx.textWidth(it.label, 12, Weight::Regular)));
+  }
+  w = std::min(w, widest) + lane;
   p.r = {0, 0, w, h};
   p.hover.resize(p.items.size(), Tween{0});
   return p;
@@ -39,12 +66,12 @@ MenuPanel PopupMenu::make(Gfx& gfx, std::vector<MenuItem> items) const {
 
 static void placeRows(MenuPanel& p) {
   p.rows.clear();
-  float y = p.r.y + 7 - p.scroll;
-  const float w = p.r.w - 14 - (p.full > p.r.h ? 8 : 0);
+  float y = p.r.y + kMenuInset - p.scroll;
+  const float w = p.r.w - 2 * kMenuInset - (p.full > p.r.h ? kScrollLane : 0);
   for (auto& it : p.items) {
-    if (it.divider) y += 9;
-    p.rows.push_back({p.r.x + 7, y, w, 30});
-    y += 30;
+    if (it.divider) y += kDividerGap;
+    p.rows.push_back({p.r.x + kMenuInset, y, w, kRowHeight});
+    y += kRowHeight;
   }
 }
 
@@ -54,10 +81,10 @@ void PopupMenu::show(Gfx& gfx, std::vector<MenuItem> items, float x, float y, bo
   MenuPanel p = make(gfx, std::move(items));
   const float W = gfx.widthDip(), H = gfx.heightDip(), w = p.r.w, h = p.r.h;
   // From the cursor toward the side with room, popping from that corner.
-  p.left = end || x + w > W - 8;
-  p.up = y + h > H - 8;
-  p.r.x = p.left ? std::max(8.f, x - w) : x;
-  p.r.y = p.up ? std::max(8.f, y - h) : y;
+  p.left = end || x + w > W - kScreenMargin;
+  p.up = y + h > H - kScreenMargin;
+  p.r.x = p.left ? std::max(kScreenMargin, x - w) : x;
+  p.r.y = p.up ? std::max(kScreenMargin, y - h) : y;
   placeRows(p);
   p.in.play(0, 1, 0.3, kSpring);
   panels_.push_back(std::move(p));
@@ -100,9 +127,9 @@ void PopupMenu::openSub(Gfx& gfx, int index, int item, bool keyboard) {
   // Beside its parent, or on its left when there is no room; its first row level with the item.
   const float W = gfx.widthDip(), H = gfx.heightDip();
   const RectF row = parent.rows[item];
-  sub.left = parent.r.right() - 2 + sub.r.w > W - 8;
-  sub.r.x = sub.left ? std::max(8.f, parent.r.x - sub.r.w + 2) : parent.r.right() - 2;
-  sub.r.y = std::max(8.f, std::min(row.y - 7, H - 8 - sub.r.h));
+  sub.left = parent.r.right() - kSubOverlap + sub.r.w > W - kScreenMargin;
+  sub.r.x = sub.left ? std::max(kScreenMargin, parent.r.x - sub.r.w + kSubOverlap) : parent.r.right() - kSubOverlap;
+  sub.r.y = std::max(kScreenMargin, std::min(row.y - kMenuInset, H - kScreenMargin - sub.r.h));
   placeRows(sub);
   sub.in.play(0, 1, 0.3, kSpring);
   panels_.push_back(std::move(sub));
@@ -145,7 +172,7 @@ UINT PopupMenu::rest(int panel, int item) {
   if (!sub && panels_[panel].open < 0) return 0;
   if (item < 0) return 0;
   // A short wait, so crossing a menu toward its submenu does not swap it on the way.
-  return sub ? 120 : 220;
+  return sub ? kOpenSubWait : kCloseSubWait;
 }
 
 void PopupMenu::settle(Gfx& gfx) {
@@ -184,8 +211,9 @@ bool PopupMenu::key(Gfx& gfx, WPARAM vk, std::function<void()>& action) {
     const MenuPanel& p = panels_[focusPanel_];
     if (focusItem_ < int(p.rows.size()) && p.full > p.r.h) {
       const RectF row = p.rows[focusItem_];
-      if (row.y < p.r.y + 7) scrollTo(focusPanel_, p.scroll - (p.r.y + 7 - row.y));
-      else if (row.bottom() > p.r.bottom() - 7) scrollTo(focusPanel_, p.scroll + row.bottom() - (p.r.bottom() - 7));
+      if (row.y < p.r.y + kMenuInset) scrollTo(focusPanel_, p.scroll - (p.r.y + kMenuInset - row.y));
+      else if (row.bottom() > p.r.bottom() - kMenuInset)
+        scrollTo(focusPanel_, p.scroll + row.bottom() - (p.r.bottom() - kMenuInset));
     }
   }
   return took;
@@ -292,18 +320,22 @@ void PopupMenu::draw(Gfx& gfx, const MenuLook& look, double t, int hotPanel, int
       const D2D1_COLOR_F ink = keyed ? look.keyText : look.text;
       const D2D1_COLOR_F iconInk = keyed ? look.keyText : withAlpha(look.icon, look.iconAlpha);
       const char* icon = it.checked == 1 ? "check" : it.icon;
-      if (icon) gfx.draw(gfx.icon(icon, 15, it.checked == 1 ? ink : iconInk, false, look.inkShadow), row.x + 10, row.cy() - 7.5f, alpha);
-      float right = row.right() - 10;
+      if (icon) {
+        const Baked b = gfx.icon(icon, kIconSize, it.checked == 1 ? ink : iconInk, false, look.inkShadow);
+        gfx.draw(b, gfx.onPixel(b, row.x + kRowPad), gfx.onPixel(b, row.cy() - kIconSize / 2), alpha);
+      }
+      float right = row.right() - kRowPad;
       if (!it.items.empty()) {
-        gfx.draw(gfx.icon("chevron_right", 14, iconInk, false, look.inkShadow), right - 14, row.cy() - 7, alpha);
-        right -= 14 + 10;
+        const Baked b = gfx.icon("chevron_right", kChevronSize, iconInk, false, look.inkShadow);
+        gfx.draw(b, gfx.onPixel(b, right - kChevronSize), gfx.onPixel(b, row.cy() - kChevronSize / 2), alpha);
+        right -= kChevronSize + kRowPad;
       }
       if (!it.keys.empty()) {
         Baked keys = gfx.text(it.keys, 10, Weight::Regular, iconInk, look.inkShadow);
         gfx.draw(keys, right - keys.w, std::round(row.cy() - keys.h / 2), alpha);
       }
       Baked label = gfx.text(it.label, 12, Weight::Regular, ink, look.inkShadow);
-      gfx.draw(label, row.x + 10 + 15 + 10, std::round(row.cy() - label.h / 2), alpha);
+      gfx.draw(label, row.x + kRowPad + kIconSize + kRowPad, std::round(row.cy() - label.h / 2), alpha);
       if (scale != 1) dc->SetTransform(world);
     }
     if (scrolls) {
@@ -318,6 +350,23 @@ void PopupMenu::draw(Gfx& gfx, const MenuLook& look, double t, int hotPanel, int
 
 // ---------------------------------------------------------------------------------------------
 // The text field
+
+namespace {
+
+// Whether the units at `i` and after it are the two halves of one character (an emoji), which the
+// caret never parts.
+bool pairAt(const std::wstring& s, int i) {
+  return i >= 0 && i + 1 < int(s.size()) && IS_SURROGATE_PAIR(s[i], s[i + 1]);
+}
+int before(const std::wstring& s, int i) { return i - (pairAt(s, i - 2) ? 2 : 1); }
+int after(const std::wstring& s, int i) { return i + (pairAt(s, i) ? 2 : 1); }
+
+}  // namespace
+
+void dropTyped(HWND hwnd) {
+  MSG typed;
+  PeekMessageW(&typed, hwnd, WM_CHAR, WM_CHAR, PM_REMOVE);
+}
 
 int fieldHit(Gfx& gfx, TextField& f, float x) {
   auto l = gfx.layout(f.text, 12, Weight::Semibold);
@@ -343,24 +392,59 @@ bool fieldChar(TextField& f, wchar_t c) {
   f.text.erase(lo, hi - lo);
   f.caret = f.anchor = lo;
   f.typed = now();
-  if (f.text.size() >= f.limit) return true;
+  // (One in two halves goes in whole or not at all.)
+  if (f.text.size() + (IS_HIGH_SURROGATE(c) ? 2 : 1) > f.limit) return true;
+  if (IS_LOW_SURROGATE(c) && (lo == 0 || !IS_HIGH_SURROGATE(f.text[lo - 1]))) return true;
   f.text.insert(f.text.begin() + f.caret, c);
   f.caret = f.anchor = f.caret + 1;
   return true;
 }
 
+namespace {
+
+void copySelection(const TextField& f, HWND owner) {
+  const int lo = std::min(f.caret, f.anchor), hi = std::max(f.caret, f.anchor);
+  if (lo == hi || !OpenClipboard(owner)) return;
+  EmptyClipboard();
+  const std::wstring part = f.text.substr(lo, hi - lo);
+  if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (part.size() + 1) * sizeof(wchar_t))) {
+    memcpy(GlobalLock(mem), part.c_str(), (part.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(mem);
+    if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
+  }
+  CloseClipboard();
+}
+
+// The clipboard's text typed in, on one line. False when the clipboard could not be opened.
+bool paste(TextField& f, HWND owner) {
+  if (!OpenClipboard(owner)) return false;
+  std::wstring pasted;
+  if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
+    if (auto* text = static_cast<const wchar_t*>(GlobalLock(data))) {
+      pasted = text;
+      GlobalUnlock(data);
+    }
+  }
+  CloseClipboard();
+  for (wchar_t c : pasted) fieldChar(f, c == L'\n' || c == L'\r' || c == L'\t' ? L' ' : c);
+  return true;
+}
+
+}  // namespace
+
 bool fieldKey(TextField& f, WPARAM vk, HWND owner) {
-  const bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = GetKeyState(VK_CONTROL) < 0;
+  // (AltGr, which writes a letter with A or C on some keyboards, is Ctrl and Alt together.)
+  const bool shift = GetKeyState(VK_SHIFT) < 0, ctrl = ctrlDown();
   const int size = int(f.text.size());
   const int lo = std::min(f.caret, f.anchor), hi = std::max(f.caret, f.anchor);
   auto wordLeft = [&](int i) {
-    while (i > 0 && space(f.text[i - 1])) i--;
-    while (i > 0 && !space(f.text[i - 1])) i--;
+    while (i > 0 && wordBreak(f.text[i - 1])) i--;
+    while (i > 0 && !wordBreak(f.text[i - 1])) i--;
     return i;
   };
   auto wordRight = [&](int i) {
-    while (i < size && !space(f.text[i])) i++;
-    while (i < size && space(f.text[i])) i++;
+    while (i < size && !wordBreak(f.text[i])) i++;
+    while (i < size && wordBreak(f.text[i])) i++;
     return i;
   };
   auto move = [&](int to) {
@@ -371,35 +455,24 @@ bool fieldKey(TextField& f, WPARAM vk, HWND owner) {
     f.text.erase(from, to - from);
     f.caret = f.anchor = from;
   };
-  auto copy = [&] {
-    if (lo == hi || !OpenClipboard(owner)) return;
-    EmptyClipboard();
-    const std::wstring part = f.text.substr(lo, hi - lo);
-    if (HGLOBAL mem = GlobalAlloc(GMEM_MOVEABLE, (part.size() + 1) * sizeof(wchar_t))) {
-      memcpy(GlobalLock(mem), part.c_str(), (part.size() + 1) * sizeof(wchar_t));
-      GlobalUnlock(mem);
-      if (!SetClipboardData(CF_UNICODETEXT, mem)) GlobalFree(mem);
-    }
-    CloseClipboard();
-  };
   switch (vk) {
     case VK_LEFT:
       if (!shift && lo != hi) f.caret = f.anchor = lo;
-      else move(ctrl ? wordLeft(f.caret) : f.caret - 1);
+      else move(ctrl ? wordLeft(f.caret) : before(f.text, f.caret));
       break;
     case VK_RIGHT:
       if (!shift && lo != hi) f.caret = f.anchor = hi;
-      else move(ctrl ? wordRight(f.caret) : f.caret + 1);
+      else move(ctrl ? wordRight(f.caret) : after(f.text, f.caret));
       break;
     case VK_HOME: move(0); break;
     case VK_END: move(size); break;
     case VK_BACK:
       if (lo != hi) cut(lo, hi);
-      else if (f.caret > 0) cut(ctrl ? wordLeft(f.caret) : f.caret - 1, f.caret);
+      else if (f.caret > 0) cut(ctrl ? wordLeft(f.caret) : before(f.text, f.caret), f.caret);
       break;
     case VK_DELETE:
       if (lo != hi) cut(lo, hi);
-      else if (f.caret < size) cut(f.caret, ctrl ? wordRight(f.caret) : f.caret + 1);
+      else if (f.caret < size) cut(f.caret, ctrl ? wordRight(f.caret) : after(f.text, f.caret));
       break;
     case 'A':
       if (!ctrl) return false;
@@ -407,31 +480,38 @@ bool fieldKey(TextField& f, WPARAM vk, HWND owner) {
       break;
     case 'C':
       if (!ctrl) return false;
-      copy();
+      copySelection(f, owner);
       break;
     case 'X':
       if (!ctrl) return false;
-      copy();
+      copySelection(f, owner);
       if (lo != hi) cut(lo, hi);
       break;
-    case 'V': {
-      if (!ctrl || !OpenClipboard(owner)) return false;
-      std::wstring pasted;
-      if (HANDLE data = GetClipboardData(CF_UNICODETEXT)) {
-        if (auto* text = static_cast<const wchar_t*>(GlobalLock(data))) {
-          pasted = text;
-          GlobalUnlock(data);
-        }
-      }
-      CloseClipboard();
-      for (wchar_t c : pasted) fieldChar(f, c == L'\n' || c == L'\r' || c == L'\t' ? L' ' : c);
+    case 'V':
+      if (!ctrl || !paste(f, owner)) return false;
       break;
-    }
     default:
       return false;
   }
   f.typed = now();
   return true;
+}
+
+void placeComposition(Gfx& gfx, const TextField& f, HWND hwnd) {
+  HIMC context = ImmGetContext(hwnd);
+  if (!context) return;
+  auto l = gfx.layout(f.text, 12, Weight::Semibold);
+  DWRITE_HIT_TEST_METRICS m{};
+  float cx = 0, cy = 0;
+  l->HitTestTextPosition(UINT32(f.caret), FALSE, &cx, &cy, &m);
+  const float s = gfx.scale(), top = f.box.cy() - m.height / 2;
+  const LONG x = std::lround((f.box.x + 1 + f.pad - f.scroll + cx) * s), y = std::lround(top * s);
+  COMPOSITIONFORM text{CFS_POINT, {x, y}, {}};
+  ImmSetCompositionWindow(context, &text);
+  // Its list of candidates keeps clear of the field.
+  CANDIDATEFORM list{0, CFS_EXCLUDE, {x, y}, {x, std::lround(f.box.y * s), x + 1, std::lround(f.box.bottom() * s)}};
+  ImmSetCandidateWindow(context, &list);
+  ImmReleaseContext(hwnd, context);
 }
 
 // `.nav-edit input`, `.album-name input`: glass with an inset shade, the accent's border and a
@@ -440,7 +520,7 @@ void drawField(Gfx& gfx, TextField& f, const FieldLook& look, bool focused, doub
   auto* dc = gfx.dc();
   const RectF& b = f.box;
   const auto rr = D2D1::RoundedRect(b.d2d(), 6, 6);
-  if (focused) gfx.rectShadow(b, 12, look.glow);
+  if (focused) gfx.draw(gfx.shadows({b.w, b.h, 6}, {{0, 0, 12, 0, look.glow}}), b.x, b.y);
   dc->FillRoundedRectangle(rr, gfx.solid(look.fill));
   {  // inset 0 1px 2px var(--edge)
     ComPtr<ID2D1RoundedRectangleGeometry> clip;
@@ -478,7 +558,7 @@ void drawField(Gfx& gfx, TextField& f, const FieldLook& look, bool focused, doub
   }
   dc->DrawTextLayout({tx, ty}, l.Get(), gfx.solid(look.text), D2D1_DRAW_TEXT_OPTIONS_ENABLE_COLOR_FONT);
   // The caret (none over a selection): steady for a moment after each change, then blinking.
-  if (focused && lo == hi && (calm || int((t - f.typed) / 0.53) % 2 == 0)) {
+  if (focused && lo == hi && (calm || int((t - f.typed) / kCaretBlink) % 2 == 0)) {
     const float x = std::round(tx + cx);
     dc->FillRectangle(D2D1::RectF(x, ty + m.top, x + 1, ty + m.top + m.height), gfx.solid(look.text));
   }

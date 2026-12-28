@@ -25,8 +25,8 @@ RectF Library::rectOf(const HotId& id) const {
   return {};
 }
 
+// The heart, Mostrar en la carpeta, and Quitar in Recientes and albums.
 int Library::cardButtons() const {
-  // The heart, Mostrar en la carpeta, and Quitar in Recientes and albums.
   return selected_.kind == TabKind::Recent || selected_.kind == TabKind::Album ? 3 : 2;
 }
 
@@ -140,24 +140,33 @@ HotId Library::beside(const std::vector<HotId>& items, const HotId& from, WPARAM
   // A row of choices lands on the one that is marked.
   for (auto& c : line)
     if (c.id.kind == Hot::DialogChoice && dialog_.kind == DialogKind::Resize) {
-      static const int presets[3] = {25, 50, 75};
       const UINT w = resizeWidth();
-      if (w && UINT(std::lround(dialog_.width * presets[c.id.a] / 100.0)) == w) return c.id;
+      if (w && presetWidth(c.id.a) == w) return c.id;
     } else if (c.id.kind == Hot::SetOption && ajustes_.rows[c.id.a].value == c.id.b) {
       return c.id;
     }
   return nearest(line);
 }
 
-// The header's button closest across.
-HotId Library::overhead(const RectF& from) const {
+// Of `items`, the one whose middle is closest across to `from`'s.
+HotId Library::closestAcross(const std::vector<HotId>& items, const RectF& from) const {
   HotId best;
   float d = 1e9f;
-  for (auto& id : headerItems()) {
+  for (auto& id : items) {
     const float dx = std::fabs(rectOf(id).cx() - from.cx());
     if (dx < d) d = dx, best = id;
   }
   return best;
+}
+
+// The header's button closest across.
+HotId Library::overhead(const RectF& from) const { return closestAcross(headerItems(), from); }
+
+// A list opened from the keys starts on its first item.
+void Library::menuFromKeys() {
+  if (!menu_.isOpen()) return;
+  std::function<void()> none;
+  menu_.key(gfx_, VK_HOME, none);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -202,6 +211,11 @@ void Library::letGo() {
 }
 
 void Library::revealCard(int at) {
+  // The first row brings what sits above the photos with it.
+  if (topRow(at)) {
+    scrollTo(0, true);
+    return;
+  }
   // Scrolled into view, as the browser does for the focus (with room for its lift and glow).
   const RectF content = contentRect();
   const float top = gridTop_ + cards_[at].y - (content.y + 0);
@@ -252,11 +266,11 @@ bool Library::barEntry() {
 
 bool Library::keyDown(WPARAM vk, bool repeat) {
   layout();
-  const bool ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
+  const bool ctrl = ctrlDown(), shift = GetKeyState(VK_SHIFT) < 0, alt = GetKeyState(VK_MENU) < 0;
   if (ctrl) {
     if (vk == 'O' && !repeat) pickFile();
     else if (!repeat && (vk == 'C' || vk == 'S' || vk == 'P'))
-      photoKey(std::wstring(shift ? L"Ctrl+Mayús+" : L"Ctrl+") + wchar_t(vk));
+      photoKey(std::wstring(shift ? say::ctrlShift() : L"Ctrl+") + wchar_t(vk));
     else if (vk == VK_SPACE && !repeat) {
       // Marks the photo the keys or the mouse are on, along with the others.
       int at = keyedCard();
@@ -282,10 +296,7 @@ bool Library::keyDown(WPARAM vk, bool repeat) {
       const RectF r = rectOf(focus_);
       contextMenu(r.x + 24, r.cy());
     }
-    if (menu_.isOpen()) {
-      std::function<void()> none;
-      menu_.key(gfx_, VK_HOME, none);  // opened from the keys, its first item has them
-    }
+    menuFromKeys();
     dirty_ = true;
     return true;
   }
@@ -317,87 +328,94 @@ bool Library::keyDown(WPARAM vk, bool repeat) {
 
 bool Library::gridKey(WPARAM vk, bool repeat) {
   const int at = keyedCard();
-  const int n = int(cards_.size());
   // A held arrow doesn't count as pressing it again.
   if (repeat && vk == nudged_) return true;
-  const bool again = vk == nudged_;
+  const KeyPress key{vk, repeat, vk == nudged_};
   nudged_ = 0;
-  auto toward = [&](WPARAM k) { return cardToward(at, k); };
-  // Going from one photo to another, or among a picked one's buttons, sounds as the mouse does; not
-  // the repeats of a held key.
-  auto blip = [&] {
-    if (!repeat) sound(Cue::Hover);
-  };
-  auto move = [&](int to) {
-    blip();
-    focusCard(to);
-  };
-  // Toward nothing to pick: the first press leans that way, the same arrow again goes on to the
-  // photo that way, standing on it, or stands on this one at the edge of the grid.
-  auto edge = [&] {
-    if (!again) {
-      nudged_ = vk;
-      if (!gCalm) {
-        nudgePath_ = cards_[at].file.path;
-        nudgeAt_ = now();
-        nudgeX_ = vk == VK_LEFT ? -6.f : vk == VK_RIGHT ? 6.f : 0.f;
-        nudgeY_ = vk == VK_UP ? -6.f : vk == VK_DOWN ? 6.f : 0.f;
-      }
+  const bool paging = vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT;
+  if (keyMode_ == KeyMode::On || paging) return standingKey(at, key);
+  if (vk == VK_ESCAPE) {
+    focusCard(at);
+    return true;
+  }
+  return keyMode_ == KeyMode::Picked ? pickedKey(at, key) : buttonKey(at, key);
+}
+
+// Going from one photo to another, or among a picked one's buttons, sounds as the mouse does; not
+// the repeats of a held key.
+void Library::keyBlip(const KeyPress& key) {
+  if (!key.repeat) sound(Cue::Hover);
+}
+
+// Toward nothing to pick: the first press leans that way, the same arrow again goes on to the
+// photo that way, standing on it, or stands on this one at the edge of the grid.
+bool Library::nudge(int at, const KeyPress& key) {
+  if (!key.again) {
+    nudged_ = key.vk;
+    if (!gCalm) {
+      nudgePath_ = cards_[at].file.path;
+      nudgeAt_ = now();
+      nudgeX_ = key.vk == VK_LEFT ? -6.f : key.vk == VK_RIGHT ? 6.f : 0.f;
+      nudgeY_ = key.vk == VK_UP ? -6.f : key.vk == VK_DOWN ? 6.f : 0.f;
     }
-    else if (toward(vk) >= 0) move(toward(vk));
-    else focusCard(at);
+  } else if (const int to = cardToward(at, key.vk); to >= 0) {
+    keyBlip(key);
+    focusCard(to);
+  } else {
+    focusCard(at);
+  }
+  dirty_ = true;
+  return true;
+}
+
+// A picked photo: Enter opens it; → goes to its first button; ↑ ↓ ← have nothing to pick.
+bool Library::pickedKey(int at, const KeyPress& key) {
+  if (key.vk == VK_RETURN || key.vk == VK_SPACE) {
+    if (key.repeat) return true;
+    keyMode_ = KeyMode::On;
+    focus_ = {Hot::Card, at};
+    sound(Cue::Click);
+    if (onOpen) onOpen(cards_[at].file);
+    return true;
+  }
+  if (key.vk == VK_RIGHT) {
+    keyBlip(key);
+    focusCard(at, KeyMode::Button, 0);
+    return true;
+  }
+  if (arrow(key.vk)) return nudge(at, key);
+  return false;
+}
+
+// On a button: ↑ ↓ go between them and back to the photo past the first and the last, ← goes back
+// to it, → has nothing to pick, and Enter and Espacio press it.
+bool Library::buttonKey(int at, const KeyPress& key) {
+  const WPARAM vk = key.vk;
+  const int b = focus_.b, count = cardButtons();
+  if (vk == VK_RIGHT) return nudge(at, key);
+  if (vk == VK_RETURN || vk == VK_SPACE) {
+    if (!key.repeat) activate(focus_);
     dirty_ = true;
     return true;
-  };
-  const bool paging = vk == VK_HOME || vk == VK_END || vk == VK_PRIOR || vk == VK_NEXT;
-  if (keyMode_ != KeyMode::On && !paging) {
-    if (vk == VK_ESCAPE) {
-      focusCard(at);
-      return true;
-    }
-    if (keyMode_ == KeyMode::Picked) {
-      // Enter opens it; → goes to its first button; ↑ ↓ ← have nothing to pick.
-      if (vk == VK_RETURN || vk == VK_SPACE) {
-        if (repeat) return true;
-        keyMode_ = KeyMode::On;
-        focus_ = {Hot::Card, at};
-        sound(Cue::Click);
-        if (onOpen) onOpen(cards_[at].file);
-        return true;
-      }
-      if (vk == VK_RIGHT) {
-        blip();
-        focusCard(at, KeyMode::Button, 0);
-        return true;
-      }
-      if (arrow(vk)) return edge();
-      return false;
-    }
-    // On a button: ↑ ↓ go between them and back to the photo past the first and the last, ←
-    // goes back to it, → has nothing to pick, and Enter and Espacio press it.
-    const int b = focus_.b, count = cardButtons();
-    if (vk == VK_RIGHT) return edge();
-    if (vk == VK_RETURN || vk == VK_SPACE) {
-      if (!repeat) activate(focus_);
-      // Taken out of the tab (Quitar, or the heart in Favoritos): its neighbor takes the keys.
-      layout();
-      if (keyedCard() < 0 && !cards_.empty()) focusCard(std::min(at, int(cards_.size()) - 1));
-      dirty_ = true;
-      return true;
-    }
-    if (vk == VK_LEFT || vk == VK_UP || vk == VK_DOWN) {
-      const int next = vk == VK_UP ? b - 1 : vk == VK_DOWN ? b + 1 : -1;
-      blip();
-      if (vk != VK_LEFT && next >= 0 && next < count) focusCard(at, KeyMode::Button, next);
-      else focusCard(at, KeyMode::Picked);
-      return true;
-    }
-    return false;
   }
+  if (vk == VK_LEFT || vk == VK_UP || vk == VK_DOWN) {
+    const int next = vk == VK_UP ? b - 1 : vk == VK_DOWN ? b + 1 : -1;
+    keyBlip(key);
+    if (vk != VK_LEFT && next >= 0 && next < count) focusCard(at, KeyMode::Button, next);
+    else focusCard(at, KeyMode::Picked);
+    return true;
+  }
+  return false;
+}
+
+// Standing on a photo: the arrows go to the photo that way, out to the bar from the first column
+// and up above the photos from the first row; Enter picks it.
+bool Library::standingKey(int at, const KeyPress& key) {
+  const WPARAM vk = key.vk;
   if (GetKeyState(VK_SHIFT) < 0) return false;
   if (vk == VK_ESCAPE) return false;
   if (vk == VK_RETURN || vk == VK_SPACE) {
-    if (!repeat) {
+    if (!key.repeat) {
       sound(Cue::Click);
       focusCard(at, KeyMode::Picked);
     }
@@ -410,31 +428,30 @@ bool Library::gridKey(WPARAM vk, bool repeat) {
   if (vk == VK_UP && topRow(at)) {
     const RectF from = rectOf({Hot::Card, at});
     // What sits above the photos closest across, else the header's.
-    const auto above = aboveItems();
-    HotId best;
-    float d = 1e9f;
-    for (auto& id : above) {
-      const float dx = std::fabs(rectOf(id).cx() - from.cx());
-      if (dx < d) d = dx, best = id;
-    }
+    HotId best = closestAcross(aboveItems(), from);
     if (best.kind == Hot::None) best = overhead(from);
     if (best.kind != Hot::None) focusOn(best);
     return true;
   }
+  const int n = int(cards_.size());
   int to = -2;
   switch (vk) {
     case VK_LEFT:
     case VK_RIGHT:
     case VK_UP:
-    case VK_DOWN: to = toward(vk); break;
+    case VK_DOWN: to = cardToward(at, vk); break;
     case VK_HOME: to = 0; break;
     case VK_END: to = n - 1; break;
     case VK_PRIOR: to = at - 1; break;
     case VK_NEXT: to = at + 1; break;
     default: return false;
   }
-  if (to >= 0 && to < n && to != at) move(to);
-  else focusCard(at);
+  if (to >= 0 && to < n && to != at) {
+    keyBlip(key);
+    focusCard(to);
+  } else {
+    focusCard(at);
+  }
   return true;
 }
 
@@ -442,87 +459,94 @@ bool Library::controlKey(WPARAM vk) {
   const HotId from = focus_;
   if (vk == VK_RETURN || vk == VK_SPACE) {
     // A tab is already picked; the rest act.
-    if (from.kind != Hot::Tab) {
-      activate(from);
-      // A list opened from the keys starts on its first item.
-      if (menu_.isOpen()) {
-        std::function<void()> none;
-        menu_.key(gfx_, VK_HOME, none);
-      }
-      // What it did may have taken it away ("Borrar historial" asks in its place).
-      layout();
-      if (from.kind == Hot::Clear && asking_) focus_ = {Hot::AskCancel};
-      else if (rectOf(focus_).w <= 0 && focus_.kind != Hot::None) {
-        if (from.kind == Hot::AskCancel || from.kind == Hot::AskClear) {
-          focus_ = {Hot::Clear};
-          if (rectOf(focus_).w <= 0 && !toGrid()) barEntry();
-        } else if (from.kind == Hot::HideBar) {
-          barEntry();
-        } else {
-          focus_ = {};
-        }
-      }
-    }
+    if (from.kind != Hot::Tab) pressControl(from);
     dirty_ = true;
     return true;
   }
   if (vk == VK_ESCAPE) return false;
   if (!arrow(vk)) return false;
-  const Hot k = from.kind;
-  // The header: ← → go along it; ↓ from «» goes into the bar under it, else to the photos.
   const auto head = headerItems();
-  if (std::find(head.begin(), head.end(), from) != head.end()) {
-    const int i = int(std::find(head.begin(), head.end(), from) - head.begin());
-    if (vk == VK_LEFT && i > 0) focusOn(head[i - 1]);
-    else if (vk == VK_RIGHT && i + 1 < int(head.size())) focusOn(head[i + 1]);
-    else if (vk == VK_DOWN) {
-      if (k == Hot::Toggle && !barHidden_) barEntry();
-      else if (!toGrid()) {
-        const auto above = aboveItems();
-        if (!above.empty()) focusOn(above[0]);
-        else barEntry();
-      }
-    }
-    return true;
-  }
-  // The bar: ↑ ↓ in its order, ↑ from its top to «», → back to the photos.
+  if (std::find(head.begin(), head.end(), from) != head.end()) return headerKey(head, from, vk);
   const auto bar = barItems();
-  if (std::find(bar.begin(), bar.end(), from) != bar.end()) {
-    const int i = int(std::find(bar.begin(), bar.end(), from) - bar.begin());
-    if (vk == VK_UP) {
-      if (i > 0) focusOn(bar[i - 1]);
-      else {
-        for (auto& h : head)
-          if (h.kind == Hot::Toggle) focusOn(h);
-      }
-    } else if (vk == VK_DOWN && i + 1 < int(bar.size())) {
-      focusOn(bar[i + 1]);
-    } else if (vk == VK_RIGHT) {
-      if (!toGrid()) {
-        const auto above = aboveItems();
-        if (!above.empty()) focusOn(above[0]);
-      }
-    }
-    return true;
-  }
-  // What sits above the photos: beside each other, ↑ to the header, ↓ to the photos, ← to the bar.
+  if (std::find(bar.begin(), bar.end(), from) != bar.end()) return barKey(bar, from, vk);
   const auto above = aboveItems();
-  if (std::find(above.begin(), above.end(), from) != above.end()) {
-    const HotId next = beside(above, from, vk);
-    if (next.kind != Hot::None) focusOn(next);
-    else if (vk == VK_UP) {
-      const HotId h = overhead(rectOf(from));
-      if (h.kind != Hot::None) focusOn(h);
-    } else if (vk == VK_DOWN) {
-      toGrid();
-    } else if (vk == VK_LEFT) {
-      barEntry();
-    }
-    return true;
-  }
+  if (std::find(above.begin(), above.end(), from) != above.end()) return aboveKey(above, from, vk);
   // Gone from the screen (an album deleted, the bar hidden): start over.
   focus_ = {};
   if (!toGrid()) barEntry();
+  return true;
+}
+
+// Enter or Espacio on a control: it acts, and the keys stay on what is there afterwards.
+void Library::pressControl(const HotId& from) {
+  activate(from);
+  menuFromKeys();
+  // What it did may have taken it away ("Borrar historial" asks in its place).
+  layout();
+  if (from.kind == Hot::Clear && asking_) focus_ = {Hot::AskCancel};
+  else if (rectOf(focus_).w <= 0 && focus_.kind != Hot::None) {
+    if (from.kind == Hot::AskCancel || from.kind == Hot::AskClear) {
+      focus_ = {Hot::Clear};
+      if (rectOf(focus_).w <= 0 && !toGrid()) barEntry();
+    } else if (from.kind == Hot::HideBar) {
+      barEntry();
+    } else {
+      focus_ = {};
+    }
+  }
+}
+
+// The header: ← → go along it; ↓ from «» goes into the bar under it, else to the photos.
+bool Library::headerKey(const std::vector<HotId>& head, const HotId& from, WPARAM vk) {
+  const int i = int(std::find(head.begin(), head.end(), from) - head.begin());
+  if (vk == VK_LEFT && i > 0) focusOn(head[i - 1]);
+  else if (vk == VK_RIGHT && i + 1 < int(head.size())) focusOn(head[i + 1]);
+  else if (vk == VK_DOWN) {
+    if (from.kind == Hot::Toggle && !barHidden_) barEntry();
+    else if (!toGrid()) {
+      const auto above = aboveItems();
+      if (!above.empty()) focusOn(above[0]);
+      else barEntry();
+    }
+  }
+  return true;
+}
+
+// The bar: ↑ ↓ in its order, ↑ from its top to «» (or the header's button closest across, where a
+// narrow window has no «»), → back to the photos.
+bool Library::barKey(const std::vector<HotId>& bar, const HotId& from, WPARAM vk) {
+  const int i = int(std::find(bar.begin(), bar.end(), from) - bar.begin());
+  if (vk == VK_UP) {
+    if (i > 0) focusOn(bar[i - 1]);
+    else {
+      HotId up = overhead(rectOf(from));
+      for (auto& h : headerItems())
+        if (h.kind == Hot::Toggle) up = h;
+      if (up.kind != Hot::None) focusOn(up);
+    }
+  } else if (vk == VK_DOWN && i + 1 < int(bar.size())) {
+    focusOn(bar[i + 1]);
+  } else if (vk == VK_RIGHT) {
+    if (!toGrid()) {
+      const auto above = aboveItems();
+      if (!above.empty()) focusOn(above[0]);
+    }
+  }
+  return true;
+}
+
+// What sits above the photos: beside each other, ↑ to the header, ↓ to the photos, ← to the bar.
+bool Library::aboveKey(const std::vector<HotId>& above, const HotId& from, WPARAM vk) {
+  const HotId next = beside(above, from, vk);
+  if (next.kind != Hot::None) focusOn(next);
+  else if (vk == VK_UP) {
+    const HotId h = overhead(rectOf(from));
+    if (h.kind != Hot::None) focusOn(h);
+  } else if (vk == VK_DOWN) {
+    toGrid();
+  } else if (vk == VK_LEFT) {
+    barEntry();
+  }
   return true;
 }
 
@@ -610,7 +634,7 @@ void Library::pickFile() {
   ComPtr<IFileOpenDialog> dialog;
   if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return;
   const std::wstring pattern = mediaPattern();
-  const COMDLG_FILTERSPEC types[] = {{L"Imágenes y videos", pattern.c_str()}};
+  const COMDLG_FILTERSPEC types[] = {{say::picturesAndVideos(), pattern.c_str()}};
   dialog->SetFileTypes(1, types);
   if (FAILED(dialog->Show(hwnd_))) return;
   ComPtr<IShellItem> item;

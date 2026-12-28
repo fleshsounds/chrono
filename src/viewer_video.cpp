@@ -10,7 +10,49 @@
 
 namespace {
 
-std::wstring percent(double volume) { return std::to_wstring(std::lround(volume * 100)) + L" %"; }
+constexpr double kBothWays = 0.3;  // seconds within which a media key from both ways is one press
+
+std::wstring percent(double volume) { return std::to_wstring(std::lround(volume * 100)) + say::percent(); }
+
+// A cue's text out of ASS's notation, and the parts of it in italics.
+struct Caption {
+  std::wstring text;
+  std::vector<DWRITE_TEXT_RANGE> slanted;
+};
+
+// \\N is a new line, \\h a space, {\\i1} and {\\i0} the italics; the rest goes.
+Caption captionOf(const std::wstring& cue) {
+  Caption caption;
+  std::wstring& text = caption.text;
+  int from = -1;
+  auto upright = [&] {
+    if (from >= 0 && int(text.size()) > from) caption.slanted.push_back({UINT32(from), UINT32(text.size() - from)});
+    from = -1;
+  };
+  for (size_t i = 0; i < cue.size(); i++) {
+    if (cue[i] == L'{') {
+      const size_t end = cue.find(L'}', i);
+      if (end == std::wstring::npos) break;
+      const std::wstring tags = cue.substr(i, end - i);
+      if (tags.find(L"\\i1") != std::wstring::npos && from < 0) from = int(text.size());
+      if (tags.find(L"\\i0") != std::wstring::npos || tags.find(L"\\r") != std::wstring::npos) upright();
+      i = end;
+    } else if (cue[i] == L'\\' && i + 1 < cue.size() && wcschr(L"Nnh{}", cue[i + 1])) {
+      const wchar_t c = cue[++i];
+      text += c == L'h' ? L'\u00A0' : c == L'{' || c == L'}' ? c : L'\n';
+    } else if (cue[i] == L'\n') {
+      upright();  // the next line is another subtitle
+      text += L'\n';
+    } else if (cue[i] != L'\r' && cue[i] != 0x2060) {
+      text += cue[i];
+    }
+  }
+  upright();
+  while (!text.empty() && iswspace(text.back())) text.pop_back();
+  for (auto& r : caption.slanted)
+    r.length = std::min(r.length, UINT32(text.size()) - std::min(UINT32(text.size()), r.startPosition));
+  return caption;
+}
 
 }  // namespace
 
@@ -28,12 +70,14 @@ void Viewer::wirePlayer() {
     player_.deviceLost();
     load(entrance_);
   };
-  player_.onProblem = [this](const std::wstring& text) { notify(text, 1); };
+  player_.onProblem = [this](const std::wstring& text) { notify(text, NoticeKind::Error); };
   player_.onEnded = [this] { videoEnded(); };
   player_.onChange = [this] {
     // A video that waits shows the spinner only past 0.3 s: most seeks are shorter.
     if (player_.waitingSince > 0) SetTimer(hwnd_, kTimerWait, 320, nullptr);
     if (wasPlaying_ && !player_.playing) rememberPlace();
+    // Paused by whatever means its controls come up, and once it plays again they may hide.
+    if (wasPlaying_ != player_.playing && !closing_) wake();
     wasPlaying_ = player_.playing;
     tellMedia();
     dirty_ = true;
@@ -41,22 +85,21 @@ void Viewer::wirePlayer() {
 }
 
 void Viewer::loadVideo() {
-  // Each video starts with its own shape, at normal speed.
-  aspect_ = 0;
-  cover_ = false;
-  autoplay_ = resumePlays_ >= 0 ? resumePlays_ == 1 : chained_ || !settings_.noAutoplay;
+  // Each video starts with its own shape, at normal speed, unless its engine started over.
+  again_ = std::exchange(kept_, std::nullopt);
+  aspect_ = again_ ? again_->aspect : 0;
+  cover_ = again_ && again_->cover;
+  autoplay_ = again_ ? again_->playing : chained_ || !settings_.noAutoplay;
   // A long one goes on from where it was left.
-  resumed_ = resumePlays_ >= 0 || settings_.noResume ? 0 : store().resumeAt(current_.path);
+  resumed_ = again_ || settings_.noResume ? 0 : store().resumeAt(current_.path);
   wasPlaying_ = false;
-  player_.load(hwnd_, gfx_, current_.path, resumed_ > 0 ? resumed_ : resumeAt_, hidden_);
-  resumeAt_ = 0;
-  resumePlays_ = -1;
+  player_.load(hwnd_, gfx_, current_.path, again_ ? again_->at : resumed_, hidden_);
 }
 
 void Viewer::keepPlace() {
-  if (!video_ || !player_.ready()) return;
-  resumeAt_ = player_.time;
-  resumePlays_ = player_.playing;
+  if (!video_) return;
+  // Started over again before it was ready, it goes on from the same place as the first time.
+  kept_ = player_.ready() ? Kept{player_.time, player_.playing, rotation_, aspect_, cover_} : again_;
   player_.keep();
 }
 
@@ -68,8 +111,12 @@ void Viewer::videoReady() {
   p->pw = player_.width;
   p->ph = player_.height;
   show(p);
+  if (again_ && again_->rotation) {
+    rotation_ = again_->rotation;
+    fit(true);
+  }
   if (mini_) placeMini(false);  // the next video may have another shape
-  if (resumed_ > 0 && player_.time > 1) notify(L"Seguís desde " + formatTime(resumed_) + L".");
+  if (resumed_ > 0 && player_.time > 1) notify(say::with(say::resumesAt, formatTime(resumed_)));
   if (autoplay_) player_.play();
   tellMedia();
   wake();
@@ -91,7 +138,7 @@ void Viewer::videoEnded() {
 
 void Viewer::moveOn() {
   ended_ = false;
-  if (!video_) return;
+  if (!video_ || !player_.ended) return;  // (it may have been played or moved again meanwhile)
   // What follows plays, even when Ajustes has videos wait for Reproducir.
   chained_ = true;
   if (playing_) {
@@ -155,11 +202,7 @@ void Viewer::setMini(bool on) {
   focus_ = -1;
   stopMotion();
   if (on) setFullscreen(false);
-  if (flight_.active) {  // still on its way from its card
-    flight_.active = false;
-    scrim_.set(1);
-    entered();
-  }
+  land();
   mini_ = on;
   miniPress_.reset();
   if (on) {
@@ -217,7 +260,7 @@ void Viewer::dragMini(POINT at, bool held) {
 
 void Viewer::grabFrame(bool save) {
   if (!loaded_ || !player_.ready()) {
-    notify(L"Todavía no hay un fotograma para guardar.", 1);
+    notify(say::noFrameYet(), NoticeKind::Error);
     return;
   }
   if (save) player_.pause();
@@ -238,7 +281,7 @@ bool Viewer::mediaKey(MediaKey key, double seconds, bool fromWindows) {
   // For a video alone: with a photo on show the keys stay with whatever plays music.
   if (key == MediaKey::None || !video_ || closing_) return false;
   // One press may come both from the keyboard and from Windows' panel.
-  const bool again = now() - lastKeyAt_ < 0.3 && fromWindows != lastFromWindows_;
+  const bool again = now() - lastKeyAt_ < kBothWays && fromWindows != lastFromWindows_;
   if (again && key != MediaKey::Seek) return true;
   lastKeyAt_ = now();
   lastFromWindows_ = fromWindows;
@@ -276,18 +319,19 @@ void Viewer::skipBy(double seconds) {
 
 void Viewer::volumeBy(double delta) {
   player_.setVolume((player_.muted ? 0 : player_.volume) + delta);
-  flash(L"Volumen " + percent(player_.volume));
+  flash(say::with(say::volumeAt, percent(player_.volume)));
 }
 
 void Viewer::setRate(double rate) { player_.setRate(rate); }
 
 void Viewer::stepRate(int direction) {
+  const int count = int(std::size(kRates));
   int at = 0;
-  for (int i = 0; i < 8; i++)
+  for (int i = 0; i < count; i++)
     if (kRates[i] == player_.rate) at = i;
-  const double next = kRates[std::min(7, std::max(0, at + direction))];
+  const double next = kRates[std::min(count - 1, std::max(0, at + direction))];
   setRate(next);
-  flash(next == 1 ? std::wstring(L"Velocidad normal") : L"Velocidad " + rateName(next));
+  flash(next == 1 ? std::wstring(say::normalSpeed()) : say::with(say::speedAt, rateName(next)));
 }
 
 bool Viewer::videoKey(WPARAM vk, bool repeat) {
@@ -323,7 +367,7 @@ bool Viewer::videoChar(wchar_t c, bool repeat) {
     case L'm':
       if (repeat) return true;
       player_.toggleMute();
-      flash(player_.muted ? std::wstring(L"Sin sonido") : L"Volumen " + percent(player_.volume));
+      flash(player_.muted ? std::wstring(say::muted()) : say::with(say::volumeAt, percent(player_.volume)));
       return true;
     case L',': player_.frameStep(-1); return true;
     case L'.': player_.frameStep(1); return true;
@@ -345,41 +389,25 @@ bool Viewer::videoChar(wchar_t c, bool repeat) {
 // and the way back.
 
 void Viewer::buildVideoBubbles() {
-  struct Def {
-    Act act;
-    const char* icon;
-    float size;
-    const wchar_t* tip;
-    int index;  // its turn to come in: the volume's rail takes the second
-  };
-  const Def defs[] = {
-      {Act::Mute, "volume_2", 17, L"Silenciar (M)", 0},
-      {Act::Prev, "chevron_left", 22, L"Archivo anterior (RePág)", 2},
-      {Act::Play, "play", 22, L"Reproducir (Espacio)", 3},
-      {Act::Next, "chevron_right", 22, L"Archivo siguiente (AvPág)", 4},
-      {Act::Subtitles, "captions", 17, L"Subtítulos", 5},
-      {Act::Settings, "sliders_horizontal", 17, L"Velocidad, audio y orden", 6},
-      {Act::Fullscreen, "maximize", 16, L"Pantalla completa (F)", 7},
-      {Act::Mini, "picture_in_picture_2", 16, L"Mini reproductor (P)", 8},
-      {Act::Info, "info", 17, L"Información (I)", 9},
+  // (The volume's rail takes the second turn to come in.)
+  const BubbleDef defs[] = {
+      {Act::Mute, "volume_2", 17, say::muteTip(), 0},
+      {Act::Prev, "chevron_left", 22, say::previousFileTip(), 2},
+      {Act::Play, "play", 22, say::playTip(), 3},
+      {Act::Next, "chevron_right", 22, say::nextFileTip(), 4},
+      {Act::Subtitles, "captions", 17, say::subtitles(), 5},
+      {Act::Settings, "sliders_horizontal", 17, say::speedAudioOrderTip(), 6},
+      {Act::Fullscreen, "maximize", 16, say::fullScreenTip(), 7},
+      {Act::Mini, "picture_in_picture_2", 16, say::miniPlayerTip(), 8},
+      {Act::Info, "info", 17, say::videoInformationTip(), 9},
   };
   bubbles_.clear();
   for (auto& d : defs) {
-    Bubble b;
-    b.act = d.act;
-    b.index = d.index;
-    b.icon = d.icon;
-    b.iconSize = d.size;
-    b.tip = d.tip;
-    if (d.act == Act::Prev || d.act == Act::Next) b.big = true, b.w = b.h = 42;
-    if (d.act == Act::Play) b.orb = true, b.w = b.h = 54, b.filledIcon = true;
+    Bubble b = toolbarBubble(d);
+    if (d.act == Act::Play) b.orb = true, b.w = b.h = kOrbSide, b.filledIcon = true;
     bubbles_.push_back(b);
   }
-  close_ = Bubble{};
-  close_.act = Act::Close;
-  close_.icon = "x";
-  close_.iconSize = 17;
-  close_.tip = L"Cerrar (Esc)";
+  buildCloseBubble();
 }
 
 void Viewer::layoutVideo() {
@@ -402,7 +430,9 @@ void Viewer::layoutVideo() {
 }
 
 int Viewer::trackAt(float x, float y) const {
-  if (closing_ || drag_ || controls_.to < 0.5) return 0;
+  if (closing_ || drag_) return 0;
+  if (showInfo_ && infoMax_ > 0 && infoBar_.contains(x, y)) return kInfoBar;
+  if (controls_.to < 0.5) return 0;
   if (showOrder_ && panelMax_ > 0 && panelBar_.contains(x, y)) return kPanelBar;
   if (!barVideo_ || !loaded_) return 0;
   return seekTrack_.contains(x, y) ? kSeek : volumeTrack_.contains(x, y) ? kVolume : 0;
@@ -413,14 +443,13 @@ double Viewer::seekAt(float x) const {
 }
 
 bool Viewer::trackMouse(UINT msg, float x, float y) {
-  const float bar = orderRect_.h - 8 - panelBar_.h;
   if (msg == WM_LBUTTONDOWN) {
     const int track = trackAt(x, y);
     if (!track || (track == kSeek && player_.duration <= 0)) return false;
     heldTrack_ = track;
     actions::holdMouse(hwnd_);
     hoverAt_ = seekAt(x);
-    panelGrab_ = y - panelBar_.y;
+    panelGrab_ = y - (track == kInfoBar ? infoBar_ : panelBar_).y;
     if (track == kSeek) {
       scrub_ = hoverAt_;
       player_.seek(scrub_);
@@ -438,8 +467,13 @@ bool Viewer::trackMouse(UINT msg, float x, float y) {
       }
     }
   }
-  if (heldTrack_ == kPanelBar && bar > 0)
-    panelScroll_.set(std::min(panelMax_, std::max(0.f, (y - panelGrab_ - orderRect_.y - 4) / bar * panelMax_)));
+  // A panel follows its capsule along the lane.
+  const auto follow = [&](Tween& scroll, const RectF& panel, const RectF& capsule, float most) {
+    const float room = panel.h - 8 - capsule.h;
+    if (room > 0) scroll.set(std::min(most, std::max(0.f, (y - panelGrab_ - panel.y - 4) / room * most)));
+  };
+  if (heldTrack_ == kPanelBar) follow(panelScroll_, orderRect_, panelBar_, panelMax_);
+  if (heldTrack_ == kInfoBar) follow(infoScroll_, infoRect_, infoBar_, infoMax_);
   if (heldTrack_ == kVolume)
     player_.setVolume(double((x - volumeTrack_.x) / volumeTrack_.w) * player_.maxVolume());
   if (msg == WM_LBUTTONUP) {
@@ -615,51 +649,25 @@ void Viewer::placeSubtitles() {
   // The picture's part below the screen (zoomed in, Recortar para llenar) counts too.
   const RectF box = photoBox();
   const float gap = gfx_.heightDip() - box.bottom();
-  const float lift = std::max(out ? (mini_ ? 76 : 172) - gap : 0.f, -gap);
+  const float lift = std::max(out ? subtitleClearance() - gap : 0.f, -gap);
   player_.setSubtitlePlace(int(std::lround(std::max(50.f, 100 - std::max(0.f, lift) / std::max(1.f, box.h) * 100))));
 }
+
+// How high over the window's bottom the subtitles keep while the controls show.
+float Viewer::subtitleClearance() const { return mini_ ? 76.f : 172.f; }
 
 void Viewer::drawSubtitles(double t) {
   const float shown = closing_ ? clamp01(chromeOut_.value(t)) : 1.f;  // it fades with the controls
   if (player_.cue.empty() || held_ || (flight_.active && !closing_) || shown < 0.003f) return;
-  // Out of ASS's notation: \\N is a new line, \\h a space, {\\i1} and {\\i0} the italics; the rest goes.
-  std::wstring text;
-  std::vector<DWRITE_TEXT_RANGE> slanted;
-  int from = -1;
-  auto upright = [&] {
-    if (from >= 0 && int(text.size()) > from) slanted.push_back({UINT32(from), UINT32(text.size() - from)});
-    from = -1;
-  };
-  const std::wstring& s = player_.cue;
-  for (size_t i = 0; i < s.size(); i++) {
-    if (s[i] == L'{') {
-      const size_t end = s.find(L'}', i);
-      if (end == std::wstring::npos) break;
-      const std::wstring tags = s.substr(i, end - i);
-      if (tags.find(L"\\i1") != std::wstring::npos && from < 0) from = int(text.size());
-      if (tags.find(L"\\i0") != std::wstring::npos || tags.find(L"\\r") != std::wstring::npos) upright();
-      i = end;
-    } else if (s[i] == L'\\' && i + 1 < s.size() && wcschr(L"Nnh{}", s[i + 1])) {
-      const wchar_t c = s[++i];
-      text += c == L'h' ? L'\u00A0' : c == L'{' || c == L'}' ? c : L'\n';
-    } else if (s[i] == L'\n') {
-      upright();  // the next line is another subtitle
-      text += L'\n';
-    } else if (s[i] != L'\r' && s[i] != 0x2060) {
-      text += s[i];
-    }
-  }
-  upright();
-  while (!text.empty() && iswspace(text.back())) text.pop_back();
-  if (text.empty()) return;
-  for (auto& r : slanted) r.length = std::min(r.length, UINT32(text.size()) - std::min(UINT32(text.size()), r.startPosition));
+  const Caption caption = captionOf(player_.cue);
+  if (caption.text.empty()) return;
 
   const float W = gfx_.widthDip(), H = gfx_.heightDip();
   const RectF box = photoBox();
   const float size = std::round(std::min(48.f, std::max(16.f, box.h * 0.045f)));
   const float bottom = std::max(0.f, H - box.bottom()) + box.h * 0.05f;
-  const float lift = std::max(0.f, (mini_ ? 76 : 172) - bottom) * float(subtitleRise_.value(t));
-  const Baked lines = gfx_.caption(text, slanted, size, std::min(W * 0.9f, 1100.f));
+  const float lift = std::max(0.f, subtitleClearance() - bottom) * float(subtitleRise_.value(t));
+  const Baked lines = gfx_.caption(caption.text, caption.slanted, size, std::min(W * 0.9f, 1100.f));
   const float px = gfx_.scale();
   auto snap = [&](float v) { return std::round(v * px) / px; };
   gfx_.dc()->SetTransform(D2D1::Matrix3x2F::Identity());
@@ -677,9 +685,9 @@ void Viewer::pickSubtitle() {
   } else {
     ComPtr<IFileOpenDialog> dialog;
     if (FAILED(CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dialog)))) return;
-    const COMDLG_FILTERSPEC types[] = {{L"Subtítulos", L"*.srt;*.ass;*.ssa;*.vtt"}};
+    const COMDLG_FILTERSPEC types[] = {{say::subtitles(), L"*.srt;*.ass;*.ssa;*.vtt"}};
     dialog->SetFileTypes(1, types);
-    dialog->SetTitle(L"Cargar subtítulos");
+    dialog->SetTitle(say::loadSubtitlesTitle());
     ComPtr<IShellItem> folder, item;
     if (SUCCEEDED(SHCreateItemFromParsingName(plainPath(folderOf(video)).c_str(), nullptr, IID_PPV_ARGS(&folder))))
       dialog->SetFolder(folder.Get());
@@ -730,103 +738,158 @@ void Viewer::drawOsd(double t) {
 std::vector<MenuItem> Viewer::videoItems() {
   std::vector<MenuItem> items;
   const bool alone = files_.size() < 2;
-  auto item = [](std::wstring label, const char* icon, std::function<void()> action, std::wstring keys = L"", bool divider = false,
-                 bool disabled = false, int checked = -1) {
-    MenuItem m;
-    m.label = std::move(label);
-    m.icon = icon;
-    m.action = std::move(action);
-    m.keys = std::move(keys);
-    m.divider = divider;
-    m.disabled = disabled;
-    m.checked = checked;
-    return m;
-  };
-  auto choice = [&](std::wstring label, bool on, std::function<void()> action, bool divider = false, bool disabled = false) {
-    return item(std::move(label), nullptr, std::move(action), L"", divider, disabled, on);
-  };
-  items.push_back(item(player_.playing ? L"Pausar" : L"Reproducir", player_.playing ? "pause" : "play",
-                       [this] { activate(Act::Play); }, L"Espacio"));
-  items.push_back(item(L"Detener", "square", [this] { player_.rewind(); }, L"S", false, !player_.playing && player_.time < 0.05));
-  items.push_back(item(L"Anterior", "skip_back", [this] { navigate(-1); }, L"RePág", false, alone));
-  items.push_back(item(L"Siguiente", "skip_forward", [this] { navigate(1); }, L"AvPág", false, alone));
+  // What it says when the menu opens is what it does, though the video ends meanwhile.
+  const bool pauses = player_.playing;
+  items.push_back({.label = pauses ? say::pause() : say::play(),
+                   .icon = pauses ? "pause" : "play",
+                   .action = [this, pauses] {
+                     if (pauses) {
+                       player_.pause();
+                       ended_ = false;  // (nothing comes after it)
+                     } else {
+                       player_.play();
+                     }
+                     wake();
+                   },
+                   .keys = say::keySpace()});
+  items.push_back({.label = say::stop(),
+                   .icon = "square",
+                   .disabled = !player_.playing && player_.time < 0.05,
+                   .action = [this] { player_.rewind(); },
+                   .keys = L"S"});
+  items.push_back(
+      {.label = say::previous(), .icon = "skip_back", .disabled = alone, .action = [this] { navigate(-1); }, .keys = say::keyPageUp()});
+  items.push_back(
+      {.label = say::next(), .icon = "skip_forward", .disabled = alone, .action = [this] { navigate(1); }, .keys = say::keyPageDown()});
+  items.push_back(speedMenu());
+  items.push_back(soundMenu());
+  items.push_back(subtitleMenu());
+  items.push_back(pictureMenu());
+  items.push_back(endMenu());
+  if (player_.chapters.size() > 1) items.push_back(chapterMenu());
+  items.push_back(
+      {.label = say::openMore(), .icon = "image_plus", .divider = true, .action = [this] { pickFile(); }, .keys = L"Ctrl+O"});
+  items.push_back({.label = showInfo_ ? say::hideInformation() : say::videoInformation(),
+                   .icon = "info",
+                   .action = [this] { activate(Act::Info); },
+                   .keys = L"I"});
+  items.push_back({.label = store().favorite(current_.path) ? say::removeFavorite() : say::addFavorite(),
+                   .icon = "heart",
+                   .action = [this] { toggleFavorite(); }});
+  items.push_back(albumItem());
+  items.push_back({.label = say::copyPath(), .icon = "link", .action = [this] { copyPath(); }, .keys = say::ctrlShiftC()});
+  items.push_back({.label = say::openWith(), .icon = "app_window", .divider = true, .action = [this] { openWith(); }});
+  items.push_back({.label = say::showInFolder(), .icon = "folder_open", .action = [this] { activate(Act::Reveal); }});
+  items.push_back({.label = say::close(), .icon = "x", .divider = true, .action = [this] { close(); }, .keys = L"Esc"});
+  return items;
+}
 
-  MenuItem speed = item(L"Velocidad", "gauge", nullptr, L"", true);
+MenuItem Viewer::speedMenu() {
+  MenuItem speed{.label = say::speed(), .icon = "gauge", .divider = true};
   for (double rate : kRates)
-    speed.items.push_back(choice(rate == 1 ? std::wstring(L"Normal") : rateName(rate), player_.rate == rate, [this, rate] { setRate(rate); }));
-  items.push_back(std::move(speed));
+    speed.items.push_back({.label = rate == 1 ? std::wstring(say::normal()) : rateName(rate),
+                           .checked = player_.rate == rate,
+                           .action = [this, rate] { setRate(rate); }});
+  return speed;
+}
 
-  MenuItem sound = item(L"Audio", "volume_2", nullptr);
+MenuItem Viewer::soundMenu() {
+  MenuItem sound{.label = say::audio(), .icon = "volume_2"};
   const auto voices = player_.tracksOf(L"audio");
   if (voices.size() > 1)  // a single track is no choice
     for (int i = 0; i < int(voices.size()); i++)
-      sound.items.push_back(choice(trackName(*voices[i], i), player_.audio() == voices[i], [this, i] { activate(Act::AudioTrack, i); }));
-  MenuItem mute = choice(L"Silenciar", player_.muted, [this] { player_.toggleMute(); }, voices.size() > 1);
-  mute.keys = L"M";
-  sound.items.push_back(std::move(mute));
-  sound.items.push_back(choice(L"Volumen hasta 200 %", player_.boost, [this] { player_.setBoost(!player_.boost); }));
-  items.push_back(std::move(sound));
+      sound.items.push_back({.label = trackName(*voices[i], i),
+                             .checked = player_.audio() == voices[i],
+                             .action = [this, i] { activate(Act::AudioTrack, i); }});
+  sound.items.push_back({.label = say::mute(),
+                         .divider = voices.size() > 1,
+                         .checked = player_.muted,
+                         .action = [this] { player_.toggleMute(); },
+                         .keys = L"M"});
+  sound.items.push_back(
+      {.label = say::volumeBoost(), .checked = player_.boost, .action = [this] { player_.setBoost(!player_.boost); }});
+  return sound;
+}
 
-  MenuItem words = item(L"Subtítulos", "captions", nullptr);
-  words.items.push_back(choice(L"Desactivados", player_.subtitle.none(), [this] { activate(Act::SubtitleNone); }));
+MenuItem Viewer::subtitleMenu() {
+  MenuItem words{.label = say::subtitles(), .icon = "captions"};
+  words.items.push_back(
+      {.label = say::subtitlesOff(), .checked = player_.subtitle.none(), .action = [this] { activate(Act::SubtitleNone); }});
   const auto own = player_.tracksOf(L"sub");
   for (int i = 0; i < int(own.size()); i++)
-    words.items.push_back(choice(trackName(*own[i], i) + (own[i]->forced ? L" (forzados)" : L""), player_.subtitle.track == own[i]->id,
-                                 [this, i] { activate(Act::SubtitleTrack, i); }));
+    words.items.push_back({.label = trackName(*own[i], i) + (own[i]->forced ? say::forcedAfter() : L""),
+                           .checked = player_.subtitle.track == own[i]->id,
+                           .action = [this, i] { activate(Act::SubtitleTrack, i); }});
   for (int i = 0; i < int(player_.subtitleFiles.size()); i++)
-    words.items.push_back(choice(subtitleFileName(current_.path, player_.subtitleFiles[i]), player_.subtitle.file == player_.subtitleFiles[i],
-                                 [this, i] { activate(Act::SubtitleFile, i); }));
-  words.items.push_back(item(L"Cargar archivo…", nullptr, [this] { pickSubtitle(); }, L"", true));
-  items.push_back(std::move(words));
+    words.items.push_back({.label = subtitleFileName(current_.path, player_.subtitleFiles[i]),
+                           .checked = player_.subtitle.file == player_.subtitleFiles[i],
+                           .action = [this, i] { activate(Act::SubtitleFile, i); }});
+  words.items.push_back({.label = say::loadFileMore(), .divider = true, .action = [this] { pickSubtitle(); }});
+  return words;
+}
 
-  MenuItem picture = item(L"Video", "film", nullptr);
-  picture.items.push_back(item(fullscreen_ ? L"Salir de pantalla completa" : L"Pantalla completa", fullscreen_ ? "minimize" : "maximize",
-                               [this] { toggleFullscreen(); }, L"F"));
-  picture.items.push_back(item(mini_ ? L"Volver al visor" : L"Mini reproductor", "picture_in_picture_2", [this] { setMini(!mini_); }, L"P"));
-  static const std::pair<const wchar_t*, double> shapes[] = {
-      {L"Proporción original", 0}, {L"Proporción 16:9", 16 / 9.0}, {L"Proporción 4:3", 4 / 3.0}, {L"Proporción 21:9", 21 / 9.0}, {L"Proporción 1:1", 1}};
+MenuItem Viewer::pictureMenu() {
+  MenuItem picture{.label = say::video(), .icon = "film"};
+  picture.items.push_back({.label = fullscreen_ ? say::leaveFullScreen() : say::fullScreen(),
+                           .icon = fullscreen_ ? "minimize" : "maximize",
+                           .action = [this] { toggleFullscreen(); },
+                           .keys = L"F"});
+  picture.items.push_back({.label = mini_ ? say::backToViewer() : say::miniPlayer(),
+                           .icon = "picture_in_picture_2",
+                           .action = [this] { setMini(!mini_); },
+                           .keys = L"P"});
+  const std::pair<const wchar_t*, double> shapes[] = {
+      {say::shapeOriginal(), 0},
+      {say::shapeWide(), 16 / 9.0},
+      {say::shapeOld(), 4 / 3.0},
+      {say::shapeCinema(), 21 / 9.0},
+      {say::shapeSquare(), 1}};
   for (auto& [label, ratio] : shapes)
-    picture.items.push_back(choice(label, aspect_ == ratio, [this, r = ratio] { setAspect(r); }, ratio == 0));
-  picture.items.push_back(choice(L"Recortar para llenar", cover_, [this] { setCover(!cover_); }, true));
-  picture.items.push_back(item(L"Girar", "rotate_cw", [this] { rotate(90); }, L"R"));
-  picture.items.push_back(item(L"Guardar fotograma…", "camera", [this] { grabFrame(true); }, L"Ctrl+S", true));
-  picture.items.push_back(item(L"Copiar fotograma", "copy", [this] { grabFrame(false); }, L"Ctrl+C"));
-  items.push_back(std::move(picture));
+    picture.items.push_back(
+        {.label = label, .divider = ratio == 0, .checked = aspect_ == ratio, .action = [this, r = ratio] { setAspect(r); }});
+  picture.items.push_back(
+      {.label = say::cropToFill(), .divider = true, .checked = cover_, .action = [this] { setCover(!cover_); }});
+  picture.items.push_back({.label = say::turn(), .icon = "rotate_cw", .action = [this] { rotate(90); }, .keys = L"R"});
+  picture.items.push_back({.label = say::saveFrameMore(),
+                           .icon = "camera",
+                           .divider = true,
+                           .action = [this] { grabFrame(true); },
+                           .keys = L"Ctrl+S"});
+  picture.items.push_back(
+      {.label = say::copyFrame(), .icon = "copy", .action = [this] { grabFrame(false); }, .keys = L"Ctrl+C"});
+  return picture;
+}
 
+// Al terminar: what happens when a video ends.
+MenuItem Viewer::endMenu() {
   using End = Settings::AfterEnd;
-  MenuItem end = item(L"Al terminar", "repeat", nullptr);
-  end.items.push_back(choice(L"Detenerse", afterEnd_ == End::Stop, [this] { setAfterEnd(End::Stop); }));
-  end.items.push_back(choice(L"Repetir este video", afterEnd_ == End::Repeat, [this] { setAfterEnd(End::Repeat); }));
-  end.items.push_back(choice(L"Seguir con el siguiente", afterEnd_ == End::Next, [this] { setAfterEnd(End::Next); }));
-  end.items.push_back(choice(L"En orden aleatorio", shuffle_, [this] { saveShuffle(shuffle_ = !shuffle_); }, true, afterEnd_ != End::Next));
-  items.push_back(std::move(end));
+  MenuItem end{.label = say::whenItEnds(), .icon = "repeat"};
+  end.items.push_back(
+      {.label = say::endStop(), .checked = afterEnd_ == End::Stop, .action = [this] { setAfterEnd(End::Stop); }});
+  end.items.push_back(
+      {.label = say::endRepeat(), .checked = afterEnd_ == End::Repeat, .action = [this] { setAfterEnd(End::Repeat); }});
+  end.items.push_back(
+      {.label = say::endNext(), .checked = afterEnd_ == End::Next, .action = [this] { setAfterEnd(End::Next); }});
+  end.items.push_back({.label = say::shuffle(),
+                       .divider = true,
+                       .disabled = afterEnd_ != End::Next,
+                       .checked = shuffle_,
+                       .action = [this] { saveShuffle(shuffle_ = !shuffle_); }});
+  return end;
+}
 
-  if (player_.chapters.size() > 1) {
-    MenuItem chapters = item(L"Capítulos", "list_video", nullptr);
-    int at = -1;
-    for (size_t i = 0; i < player_.chapters.size(); i++)
-      if (player_.chapters[i].time <= player_.time + 0.25) at = int(i);
-    for (size_t i = 0; i < player_.chapters.size(); i++) {
-      const VideoChapter& c = player_.chapters[i];
-      MenuItem m = choice(c.title.empty() ? L"Capítulo " + std::to_wstring(i + 1) : c.title, int(i) == at,
-                          [this, to = c.time] { player_.seek(to); });
-      m.keys = formatTime(c.time);
-      chapters.items.push_back(std::move(m));
-    }
-    items.push_back(std::move(chapters));
+// The chapters, the one playing checked, each with where it starts.
+MenuItem Viewer::chapterMenu() {
+  MenuItem chapters{.label = say::chapters(), .icon = "list_video"};
+  int at = -1;
+  for (size_t i = 0; i < player_.chapters.size(); i++)
+    if (player_.chapters[i].time <= player_.time + 0.25) at = int(i);
+  for (size_t i = 0; i < player_.chapters.size(); i++) {
+    const VideoChapter& c = player_.chapters[i];
+    chapters.items.push_back({.label = c.title.empty() ? say::with(say::chapterNumber, std::to_wstring(i + 1)) : c.title,
+                              .checked = int(i) == at,
+                              .action = [this, to = c.time] { player_.seek(to); },
+                              .keys = formatTime(c.time)});
   }
-
-  items.push_back(item(L"Abrir…", "image_plus", [this] { pickFile(); }, L"Ctrl+O", true));
-  items.push_back(item(showInfo_ ? L"Ocultar información" : L"Información del video", "info", [this] { activate(Act::Info); }, L"I"));
-  items.push_back(item(store().favorite(current_.path) ? L"Quitar de favoritos" : L"Guardar en favoritos", "heart",
-                       [this] { toggleFavorite(); }));
-  items.push_back(albumItem());
-  items.push_back(item(L"Copiar ruta", "link", [this] { copyPath(); }, L"Ctrl+Mayús+C"));
-  items.push_back(item(L"Abrir con…", "app_window", [this] {
-    const std::wstring error = actions::openWith(current_.path);
-    if (!error.empty()) notify(error, 1);
-  }, L"", true));
-  items.push_back(item(L"Mostrar en la carpeta", "folder_open", [this] { activate(Act::Reveal); }));
-  items.push_back(item(L"Cerrar", "x", [this] { close(); }, L"Esc", true));
-  return items;
+  return chapters;
 }

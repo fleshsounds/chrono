@@ -31,11 +31,15 @@ class Renderer {
   std::wstring full(const Upright& photo, const Edit& edit, Upright& out);
 
  private:
+  // What the passes draw into: 8 bits a channel, or 16 for a photo with transparency, whose premultiplied
+  // colors would lose levels in 8.
+  static constexpr DXGI_FORMAT kPlain = DXGI_FORMAT_B8G8R8A8_UNORM, kPremultiplied = DXGI_FORMAT_R16G16B16A16_UNORM;
   struct Target {
     ComPtr<ID3D11Texture2D> texture;
     ComPtr<ID3D11RenderTargetView> target;
     ComPtr<ID3D11ShaderResourceView> view;
     UINT w = 0, h = 0;
+    DXGI_FORMAT format = kPlain;
   };
   struct Place {  // where a target sits in the edited photo
     UINT w, h;
@@ -45,7 +49,12 @@ class Renderer {
   };
   struct Pass;  // the shaders' constants
 
-  bool size(Target& t, UINT w, UINT h);
+  // False when the card has no room for it.
+  bool make(Target& t, const D3D11_TEXTURE2D_DESC& d);
+  bool ensureSize(Target& t, UINT w, UINT h, DXGI_FORMAT format = kPlain);
+  // The photo, or `part` of it, for the passes to read, and with smaller copies for a small view; null when
+  // the card has no room for it.
+  ComPtr<ID3D11ShaderResourceView> upload(const Upright& photo, const RECT& part, bool withSmaller);
   bool run(const Edit& edit, ID3D11ShaderResourceView* source, const Affine& map, const Place& place, Target& end);
   void pass(ID3D11PixelShader* shader, const Pass& constants, ID3D11ShaderResourceView* image,
             ID3D11ShaderResourceView* second, Target& to);
@@ -53,7 +62,7 @@ class Renderer {
   ComPtr<ID3D11Device> device_;
   ComPtr<ID3D11DeviceContext> context_;
   ComPtr<ID3D11VertexShader> vertex_;
-  ComPtr<ID3D11PixelShader> base_, copy_, blur_, finish_;
+  ComPtr<ID3D11PixelShader> premultiplied_, base_, copy_, blur_, finish_;
   ComPtr<ID3D11Buffer> constants_;
   ComPtr<ID3D11SamplerState> smooth_;
   ComPtr<ID3D11RasterizerState> raster_;

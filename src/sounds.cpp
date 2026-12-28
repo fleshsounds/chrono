@@ -12,6 +12,7 @@
 #include <deque>
 #include <map>
 #include <mutex>
+#include <optional>
 #include <random>
 #include <thread>
 
@@ -26,6 +27,7 @@ constexpr float kMusicGain = 0.25f;
 constexpr double kFadeIn = 1.5, kFadeOut = 0.6, kCrossfade = 0.8;
 constexpr double kHoverGap = 0.08;  // running the mouse across the grid plays at most one this often
 constexpr double kIdle = 30;        // silent this long, the sound device is let rest
+constexpr size_t kFrameBytes = 8;   // a stereo sample: two 32-bit floats
 
 // ---------------------------------------------------------------------------------------------
 // The mixer
@@ -108,9 +110,14 @@ struct Mixer {
 // ---------------------------------------------------------------------------------------------
 // What plays each day
 
+// The music's file names, and the startup sounds', start so.
+bool isMusic(const char* name) { return !strncmp(name, "acerca-", 7); }
+bool isStartup(const char* name) { return !strncmp(name, "inicio-", 7); }
+
 uint32_t dayHash(const std::string& day) {
-  uint32_t h = 2166136261u;
-  for (unsigned char c : day) h = (h ^ c) * 16777619u;
+  constexpr uint32_t kFnvOffset = 2166136261u, kFnvPrime = 16777619u;  // FNV-1a
+  uint32_t h = kFnvOffset;
+  for (unsigned char c : day) h = (h ^ c) * kFnvPrime;
   // MurmurHash3's finalizer, as in Chrono 1, so both versions have the same day's sounds.
   h = (h ^ (h >> 16)) * 0x85ebca6bu;
   h = (h ^ (h >> 13)) * 0xc2b2ae35u;
@@ -213,22 +220,7 @@ class Engine {
       if (t - hoverAt_ < kHoverGap) return;
       hoverAt_ = t;
     }
-    std::string name;
-    switch (cue) {
-      case Cue::Startup: name = startupOf(sounds::localDay()); break;
-      case Cue::Hover: name = takeOf("hover", hoverTake_); break;
-      case Cue::Shift: name = takeOf("correr", shiftTake_); break;
-      case Cue::Click: name = "clic"; break;
-      case Cue::Favorite: name = "favorito"; break;
-      case Cue::Unfavorite: name = "quitar-favorito"; break;
-      case Cue::Remove: name = "eliminar"; break;
-      case Cue::Error: name = "error"; break;
-      case Cue::HideBar: name = "barra-esconder"; break;
-      case Cue::ShowBar: name = "barra-mostrar"; break;
-      case Cue::ViewerClosed: name = "cerrar-visor"; break;
-      case Cue::Lift: name = "levantar"; break;
-      case Cue::Drop: name = "soltar"; break;
-    }
+    const std::string name = nameOf(cue);
     const int id = resourceOf(name, dark_);
     const bool dark = dark_;
     auto begin = [this, name, dark](std::shared_ptr<const Clip> clip) {  // (with `m_` held)
@@ -240,7 +232,7 @@ class Engine {
     const auto it = clips_.find(id);
     if (it != clips_.end()) begin(it->second);
     else  // not decoded yet: as soon as it is
-      add(true, [this, id, begin] {
+      addFirst([this, id, begin] {
         if (auto clip = clipOf(id, quit_)) {
           std::lock_guard lock(m_);
           begin(clip);
@@ -252,7 +244,7 @@ class Engine {
     if (muted_) return;
     startup_ = resourceOf(startupOf(sounds::localDay()), dark_);
     std::lock_guard lock(m_);
-    add(true, [this, id = startup_] { clipOf(id, quit_); });
+    addFirst([this, id = startup_] { clipOf(id, quit_); });
     early_ = true;
     running_ = false;
     SetEvent(wake_);
@@ -276,10 +268,10 @@ class Engine {
       mixer_.endMusic();
       // Decoded, a tune is some 30 MB a version: it is let go, and decoded again the next time.
       for (auto& s : kSounds)
-        if (!strncmp(s.name, "acerca-", 7)) clips_.erase(s.day), clips_.erase(s.night);
+        if (isMusic(s.name)) clips_.erase(s.day), clips_.erase(s.night);
       return;
     }
-    add(true, [this, id, name = tune_, dark = dark_] {
+    addFirst([this, id, name = tune_, dark = dark_] {
       auto clip = clipOf(id, drop_);
       std::lock_guard lock(m_);
       // Closed, silenced or the other theme by now: it doesn't start.
@@ -297,6 +289,26 @@ class Engine {
   }
 
  private:
+  // The file a cue plays (of the three takes of some, the next one).
+  std::string nameOf(Cue cue) {
+    switch (cue) {
+      case Cue::Startup: return startupOf(sounds::localDay());
+      case Cue::Hover: return takeOf("hover", hoverTake_);
+      case Cue::Shift: return takeOf("correr", shiftTake_);
+      case Cue::Click: return "clic";
+      case Cue::Favorite: return "favorito";
+      case Cue::Unfavorite: return "quitar-favorito";
+      case Cue::Remove: return "eliminar";
+      case Cue::Error: return "error";
+      case Cue::HideBar: return "barra-esconder";
+      case Cue::ShowBar: return "barra-mostrar";
+      case Cue::ViewerClosed: return "cerrar-visor";
+      case Cue::Lift: return "levantar";
+      case Cue::Drop: return "soltar";
+    }
+    return "";
+  }
+
   // A line in the hidden tests' list of what would have sounded, and when (ms).
   void note(const char* format, ...) {
     if (!log_) return;
@@ -309,18 +321,21 @@ class Engine {
     fflush(log_);
   }
 
-  // The loader's thread.
-  void add(bool first, std::function<void()> job) {  // (with `m_` held)
-    if (first) jobs_.push_front(std::move(job));
-    else jobs_.push_back(std::move(job));
+  // The loader's thread. A job is added with `m_` held: ahead of the rest, or after them.
+  void addFirst(std::function<void()> job) {
+    jobs_.push_front(std::move(job));
+    more_.notify_one();
+  }
+  void addLast(std::function<void()> job) {
+    jobs_.push_back(std::move(job));
     more_.notify_one();
   }
   // The theme's set, but for what a day may not need: the startup sounds and the music.
   void preload() {
     std::lock_guard lock(m_);
     for (auto& s : kSounds)
-      if (strncmp(s.name, "acerca-", 7) && strncmp(s.name, "inicio-", 7))
-        add(false, [this, id = dark_ ? s.night : s.day] { clipOf(id, quit_); });
+      if (!isMusic(s.name) && !isStartup(s.name))
+        addLast([this, id = dark_ ? s.night : s.day] { clipOf(id, quit_); });
     prepare_ = true;
     SetEvent(wake_);
   }
@@ -351,6 +366,13 @@ class Engine {
     }
   }
 
+  // A device that can't be opened is tried again kRetry seconds later (kLongAgo: at once).
+  static constexpr double kRetry = 2, kLongAgo = -10;
+  // The device asks for more every 10 ms: one that hasn't in kDeviceGone ms has gone. Without one,
+  // time goes by in steps of kTickAlone ms.
+  static constexpr DWORD kDeviceGone = 200, kTickAlone = 10;
+  static constexpr REFERENCE_TIME kBuffer = 200000;  // 20 ms, in ticks of 100 ns
+
   // The speaker's thread. The device is the one Windows has as its default, opened ahead of the
   // first sound and started with it. When it goes or another takes its place, what plays goes on
   // in the new one; with none, time goes by all the same, so nothing piles up to sound late.
@@ -358,7 +380,7 @@ class Engine {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     DWORD task = 0;
     HANDLE priority = AvSetMmThreadCharacteristicsW(L"Audio", &task);
-    double quiet = now(), tried = -10, clock = now();
+    double quiet = now(), tried = kLongAgo, clock = now();
     for (;;) {
       bool busy, early, prepare;
       {
@@ -373,9 +395,9 @@ class Engine {
       if (watcher_.changed.exchange(false)) {
         if (client_) prepare = true;
         close();
-        tried = -10;
+        tried = kLongAgo;
       }
-      if (!client_ && (busy || early || prepare) && t - tried > 2) {
+      if (!client_ && (busy || early || prepare) && t - tried > kRetry) {
         tried = t;
         open();
         t = now();
@@ -386,7 +408,7 @@ class Engine {
         if (!feed()) {
           // Unplugged, or set to another format: it is opened again, or the next one is.
           close();
-          tried = -10;
+          tried = kLongAgo;
           if (!open()) tried = t;
           continue;
         }
@@ -405,9 +427,8 @@ class Engine {
         running_ = true;
       }
       HANDLE events[] = {wake_, due_};
-      // (The device asks for more every 10 ms; one that stops asking has gone.)
-      if (started_) WaitForMultipleObjects(2, events, FALSE, 200);
-      else WaitForSingleObject(wake_, busy ? 10 : INFINITE);
+      if (started_) WaitForMultipleObjects(2, events, FALSE, kDeviceGone);
+      else WaitForSingleObject(wake_, busy ? kTickAlone : INFINITE);
     }
     close();
     if (devices_) devices_->UnregisterEndpointNotificationCallback(&watcher_);
@@ -415,6 +436,7 @@ class Engine {
     if (priority) AvRevertMmThreadCharacteristics(priority);
     CoUninitialize();
   }
+
   bool open() {
     if (actions::gDry) return false;  // the hidden tests open no device
     if (!devices_) {
@@ -423,12 +445,12 @@ class Engine {
     }
     ComPtr<IMMDevice> device;
     // Windows takes care of a device with another rate or more speakers.
-    WAVEFORMATEX f{WAVE_FORMAT_IEEE_FLOAT, 2, DWORD(kRate), DWORD(kRate) * 8, 8, 32, 0};
+    WAVEFORMATEX f{WAVE_FORMAT_IEEE_FLOAT, 2, DWORD(kRate), DWORD(kRate) * kFrameBytes, kFrameBytes, 32, 0};
     const DWORD flags = AUDCLNT_STREAMFLAGS_EVENTCALLBACK | AUDCLNT_STREAMFLAGS_AUTOCONVERTPCM |
                         AUDCLNT_STREAMFLAGS_SRC_DEFAULT_QUALITY;
     if (SUCCEEDED(devices_->GetDefaultAudioEndpoint(eRender, eConsole, &device)) &&
         SUCCEEDED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr, &client_)) &&
-        SUCCEEDED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, 200000 /* 20 ms */, 0, &f, nullptr)) &&
+        SUCCEEDED(client_->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, kBuffer, 0, &f, nullptr)) &&
         SUCCEEDED(client_->SetEventHandle(due_)) && SUCCEEDED(client_->GetBufferSize(&size_)) &&
         SUCCEEDED(client_->GetService(IID_PPV_ARGS(&render_))))
       return true;
@@ -448,7 +470,7 @@ class Engine {
     if (!frames) return true;
     BYTE* out = nullptr;
     if (FAILED(render_->GetBuffer(frames, &out))) return false;
-    memset(out, 0, size_t(frames) * 8);
+    memset(out, 0, size_t(frames) * kFrameBytes);
     {
       std::lock_guard lock(m_);
       mixer_.mix(reinterpret_cast<float*>(out), frames);
@@ -496,6 +518,107 @@ class Engine {
 
 std::unique_ptr<Engine> engine;
 
+// ---------------------------------------------------------------------------------------------
+// Chrono.exe --sounds
+
+constexpr int kDaysListed = 800;
+constexpr uint64_t kTicksPerDay = 864000000000ull;  // in FILETIME's ticks of 100 ns
+
+bool writeFloats(const std::wstring& folder, const std::string& name, const std::vector<float>& pcm) {
+  FILE* f = nullptr;
+  _wfopen_s(&f, (folder + L"\\" + widen(name) + L".f32").c_str(), L"wb");
+  if (!f) return false;
+  fwrite(pcm.data(), sizeof(float), pcm.size(), f);
+  return fclose(f) == 0;
+}
+
+using Clips = std::map<std::string, std::shared_ptr<const Clip>>;
+
+// Every file, day and night ("dia-clic", "noche-clic"), and how long each took to decode (ms).
+struct Decoded {
+  Clips clips;
+  std::string times;
+};
+
+// Each file as it decodes, written as it is; none when one can't be decoded or written.
+std::optional<Decoded> writeDecoded(const std::wstring& folder) {
+  const std::atomic<bool> stop{false};
+  Decoded decoded;
+  for (auto& s : kSounds)
+    for (const bool dark : {false, true}) {
+      const double t = now();
+      auto clip = std::make_shared<const Clip>(decode(dark ? s.night : s.day, stop));
+      const std::string name = std::string(dark ? "noche-" : "dia-") + s.name;
+      decoded.times += name + " " + std::to_string((now() - t) * 1000) + "\n";
+      if (!clip->frames || !writeFloats(folder, name, clip->pcm)) return std::nullopt;
+      decoded.clips[name] = clip;
+    }
+  return decoded;
+}
+
+// The mixer, fed in pieces of uneven sizes as a device asks for them.
+std::vector<float> mixed(Mixer& m, double seconds) {
+  std::vector<float> out(size_t(seconds * kRate) * 2, 0.f);
+  size_t at = 0, n = 441;
+  while (at < out.size() / 2) {
+    n = std::min(n % 1031 + 97, out.size() / 2 - at);
+    m.mix(out.data() + at * 2, n);
+    at += n;
+  }
+  return out;
+}
+
+void append(std::vector<float>& to, const std::vector<float>& more) { to.insert(to.end(), more.begin(), more.end()); }
+
+// Two laps and a half of a tune: the fade in, then each splice.
+bool writeLaps(const std::wstring& folder, const char* name, const std::shared_ptr<const Clip>& tune) {
+  Mixer m;
+  m.start(tune);
+  return writeFloats(folder, std::string("vueltas-") + name, mixed(m, tune->frames / kRate * 2.5));
+}
+
+// The day's tune for 5 s, its night version crossfaded, 3 s later the end; and 1 s after it has gone.
+bool writeThemeChange(const std::wstring& folder, const Clips& clips) {
+  Mixer m;
+  m.start(clips.at("dia-acerca-pulso"));
+  std::vector<float> out = mixed(m, 5);
+  m.start(clips.at("noche-acerca-pulso"));
+  append(out, mixed(m, 3));
+  m.endMusic();
+  append(out, mixed(m, 1.6));
+  return m.voices.empty() && writeFloats(folder, "cambio-de-tema", out);
+}
+
+// Two sounds one over the other at 60 %.
+bool writeOverlap(const std::wstring& folder, const Clips& clips) {
+  Mixer m;
+  m.level = 0.6f;
+  m.play(clips.at("dia-clic"));
+  std::vector<float> out = mixed(m, 0.1);
+  m.play(clips.at("dia-favorito"));
+  append(out, mixed(m, 1));
+  return m.voices.empty() && writeFloats(folder, "encimados", out);
+}
+
+// Which tune and which startup sound each day has, from 2026-01-01 on.
+std::string daysList() {
+  std::string days;
+  SYSTEMTIME day{2026, 1, 0, 1};
+  FILETIME ft;
+  SystemTimeToFileTime(&day, &ft);
+  for (int i = 0; i < kDaysListed; i++) {
+    SYSTEMTIME d;
+    FileTimeToSystemTime(&ft, &d);
+    char text[16];
+    sprintf_s(text, "%04d-%02d-%02d", d.wYear, d.wMonth, d.wDay);
+    days += std::string(text) + " " + tuneOf(text) + " " + startupOf(text) + "\n";
+    ULARGE_INTEGER n{{ft.dwLowDateTime, ft.dwHighDateTime}};
+    n.QuadPart += kTicksPerDay;
+    ft = {n.LowPart, n.HighPart};
+  }
+  return days;
+}
+
 }  // namespace
 
 namespace sounds {
@@ -531,79 +654,14 @@ std::string localDay() {
 }
 
 int writeAll(const std::wstring& folder) {
-  const std::atomic<bool> stop{false};
-  auto write = [&](const std::string& name, const std::vector<float>& pcm) {
-    FILE* f = nullptr;
-    _wfopen_s(&f, (folder + L"\\" + widen(name) + L".f32").c_str(), L"wb");
-    if (!f) return false;
-    fwrite(pcm.data(), sizeof(float), pcm.size(), f);
-    return fclose(f) == 0;
-  };
-  // Each file as it decodes.
-  std::map<std::string, std::shared_ptr<const Clip>> all;
-  std::string times, days;
-  for (auto& s : kSounds)
-    for (const bool dark : {false, true}) {
-      const double t = now();
-      auto clip = std::make_shared<const Clip>(decode(dark ? s.night : s.day, stop));
-      const std::string name = std::string(dark ? "noche-" : "dia-") + s.name;
-      times += name + " " + std::to_string((now() - t) * 1000) + "\n";
-      if (!clip->frames || !write(name, clip->pcm)) return 1;
-      all[name] = clip;
-    }
-  // The mixer, fed in pieces of uneven sizes as a device asks for them.
-  auto mixed = [](Mixer& m, double seconds) {
-    std::vector<float> out(size_t(seconds * kRate) * 2, 0.f);
-    size_t at = 0, n = 441;
-    while (at < out.size() / 2) {
-      n = std::min(n % 1031 + 97, out.size() / 2 - at);
-      m.mix(out.data() + at * 2, n);
-      at += n;
-    }
-    return out;
-  };
-  auto append = [](std::vector<float>& to, const std::vector<float>& more) { to.insert(to.end(), more.begin(), more.end()); };
-  for (auto name : {"dia-acerca-acuario", "dia-acerca-pulso", "noche-acerca-acuario", "noche-acerca-pulso"}) {
-    // Two laps and a half: the fade in, then each splice.
-    Mixer m;
-    m.start(all[name]);
-    if (!write(std::string("vueltas-") + name, mixed(m, all[name]->frames / kRate * 2.5))) return 1;
-  }
-  {
-    // The day's tune for 5 s, its night version crossfaded, 3 s later the end; and 1 s after it has gone.
-    Mixer m;
-    m.start(all["dia-acerca-pulso"]);
-    std::vector<float> out = mixed(m, 5);
-    m.start(all["noche-acerca-pulso"]);
-    append(out, mixed(m, 3));
-    m.endMusic();
-    append(out, mixed(m, 1.6));
-    if (!m.voices.empty() || !write("cambio-de-tema", out)) return 1;
-  }
-  {
-    // Two sounds one over the other at 60 %.
-    Mixer m;
-    m.level = 0.6f;
-    m.play(all["dia-clic"]);
-    std::vector<float> out = mixed(m, 0.1);
-    m.play(all["dia-favorito"]);
-    append(out, mixed(m, 1));
-    if (!m.voices.empty() || !write("encimados", out)) return 1;
-  }
-  SYSTEMTIME day{2026, 1, 0, 1};
-  FILETIME ft;
-  SystemTimeToFileTime(&day, &ft);
-  for (int i = 0; i < 800; i++) {
-    SYSTEMTIME d;
-    FileTimeToSystemTime(&ft, &d);
-    char text[16];
-    sprintf_s(text, "%04d-%02d-%02d", d.wYear, d.wMonth, d.wDay);
-    days += std::string(text) + " " + tuneOf(text) + " " + startupOf(text) + "\n";
-    ULARGE_INTEGER n{{ft.dwLowDateTime, ft.dwHighDateTime}};
-    n.QuadPart += 864000000000ull;
-    ft = {n.LowPart, n.HighPart};
-  }
-  for (auto& [name, text] : {std::pair{L"\\tiempos.txt", times}, std::pair{L"\\dias.txt", days}}) {
+  const std::optional<Decoded> decoded = writeDecoded(folder);
+  if (!decoded) return 1;
+  const auto& clips = decoded->clips;
+  for (auto name : {"dia-acerca-acuario", "dia-acerca-pulso", "noche-acerca-acuario", "noche-acerca-pulso"})
+    if (!writeLaps(folder, name, clips.at(name))) return 1;
+  if (!writeThemeChange(folder, clips) || !writeOverlap(folder, clips)) return 1;
+  const std::string days = daysList();
+  for (auto& [name, text] : {std::pair{L"\\tiempos.txt", decoded->times}, std::pair{L"\\dias.txt", days}}) {
     FILE* f = nullptr;
     _wfopen_s(&f, (folder + name).c_str(), L"wb");
     if (!f) return 1;

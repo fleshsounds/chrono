@@ -1,4 +1,4 @@
-// The library's thumbnails: made on worker threads (as many as the PC has to spare, up to eight)
+// The library's thumbnails: made on worker threads (a third of the PC's, two to six)
 // and kept on disk (as Chrono 1's image cache) so a card that comes back has its photo at once. The
 // window says which cards wait, the most urgent first, each time that changes (`want`): what is on
 // screen now always goes before what was. Each one passes twice: first what is quick (the thumbnail
@@ -57,6 +57,8 @@ class Thumbs {
   enum class Kind { Quick, Slow, Rest };
   bool take(bool quickOnly, Job& job, Kind& kind);
   void run(bool quickOnly);
+  void makeRest(const Job& job);
+  void pass(const Job& job, Kind kind);
   void post(Thumb* t);
 
   HWND hwnd_ = nullptr;
@@ -79,9 +81,10 @@ class Thumbs {
 // files either way are some 200 MB of the cache.
 constexpr size_t kRestReach = 3000;
 
-// A picture in the cache: where it goes, and reading and writing it ("png", or "jpg" for the opaque
-// ones). Any thread with COM.
+// A file in the cache: where it goes (`type` is its extension: kCacheType for a thumbnail), and
+// reading and writing a picture there (a JPEG, or a PNG by its extension). Any thread with COM.
 std::wstring cachePath(const std::wstring& key, const wchar_t* type);
+std::wstring thumbFile(const Entry& e);  // where its thumbnail is kept
 bool readCached(const std::wstring& file, Thumb& t);
 void writeCached(const std::wstring& file, const Thumb& t);
 
@@ -89,5 +92,7 @@ void writeCached(const std::wstring& file, const Thumb& t);
 // become a thumbnail, to be kept and to be read back, written as a text file.
 int benchThumbs(const std::wstring& folder, const std::wstring& report);
 
-// The folder for Chrono 2's cache and data, created on first use.
-std::wstring dataFolder(bool roaming);
+// Chrono 2's folders, created on first use with the cache inside: the local one holds the cache,
+// the roaming one the library.
+std::wstring localDataFolder();
+std::wstring roamingDataFolder();

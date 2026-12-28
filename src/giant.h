@@ -43,7 +43,6 @@ class Giant {
   int levels() const;                // 0 when there was no memory for it: the small copy is all there is
   UINT widthOf(int level) const;
   UINT heightOf(int level) const;
-  bool failed() const;               // the file could not be read to its end
   // The pieces wanted now, the first one first, in place of those asked for before. One that was
   // sent and not yet taken is not sent again.
   void want(const std::vector<TileKey>& keys);

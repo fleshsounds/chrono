@@ -4,10 +4,18 @@
 #pragma once
 
 #include "common.h"
+#include "library_file.h"
 #include "settings.h"
 
 #include <map>
 #include <optional>
+
+// From the threads that read and write library.json to each of Chrono's windows; wParam: a StoreNews.
+constexpr UINT WM_APP_STORE = WM_APP + 30;
+enum class StoreNews {
+  Read,    // the file, held by another program until now, was read: `catchUp`
+  Saving,  // what changes cannot be saved, or can again: `notice`
+};
 
 struct Album {
   std::wstring id;
@@ -43,9 +51,17 @@ class Store {
   // Ajustes, once something was changed in Chrono 2; until then they are Chrono 1's (loadSettings).
   std::optional<Settings> settings;
 
+  // A file that is there but cannot be read (another program has it) is tried again on a thread of its
+  // own, and nothing is saved until it is read: what changes meanwhile is added to it then.
   void load();
+  void catchUp();      // on StoreNews::Read
   void save() const;   // (on a thread of its own: `flush` waits for it)
   void flush() const;  // before Chrono ends
+  bool unread() const { return unread_; }
+  // What is wrong with the file, to show for as long as it lasts, or an empty string; and the last one a
+  // window showed.
+  std::wstring notice() const;
+  std::wstring told;
 
   void visit(const std::wstring& path);  // opened: first in Recientes
   // Albums (Chrono 1's rules): a name is trimmed, at most 60 letters and no other album's, ignoring
@@ -61,6 +77,13 @@ class Store {
   Album* album(const std::wstring& id);
   double resumeAt(const std::wstring& path) const;           // 0: from the start
   bool setResume(const std::wstring& path, double at);       // 0 forgets it; false when nothing changed
+
+ private:
+  void take(library_file::Found found, const std::string& text);
+  bool parse(const std::string& text);
+  void add(const Store& later);
+  bool unread_ = false;
+  std::wstring keptAside_;  // where the damaged file went, when it was
 };
 
 Store& store();

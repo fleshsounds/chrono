@@ -8,6 +8,7 @@ struct Json;
 
 struct Settings {
   // General.
+  Language language = Language::English;
   enum class Theme { System, Light, Dark } theme = Theme::System;
   bool reduceMotion = false;  // Animaciones off (the header's waves go too)
   bool skipIntro = false;     // Saludo animado al empezar el día off

@@ -28,6 +28,34 @@ MediaKey mediaKeyOf(LPARAM lp) {
   }
 }
 
+namespace {
+
+// Windows counts time in ticks of 100 ns.
+constexpr double kTicksPerSecond = 1e7;
+constexpr INT64 kTicksPerMillisecond = 10000;
+// Windows carries the time on by itself: it is told again when it is this many seconds off, and
+// every so often all the same.
+constexpr double kDrift = 1, kRetell = 5;
+
+MediaKey keyOf(SystemMediaTransportControlsButton button) {
+  switch (button) {
+    case SystemMediaTransportControlsButton_Play: return MediaKey::Play;
+    case SystemMediaTransportControlsButton_Pause: return MediaKey::Pause;
+    case SystemMediaTransportControlsButton_Stop: return MediaKey::Stop;
+    case SystemMediaTransportControlsButton_Next: return MediaKey::Next;
+    case SystemMediaTransportControlsButton_Previous: return MediaKey::Previous;
+    case SystemMediaTransportControlsButton_FastForward: return MediaKey::Forward;
+    case SystemMediaTransportControlsButton_Rewind: return MediaKey::Back;
+    default: return MediaKey::None;
+  }
+}
+
+ABI::Windows::Foundation::TimeSpan span(double seconds) {
+  return ABI::Windows::Foundation::TimeSpan{INT64(seconds * kTicksPerSecond)};
+}
+
+}  // namespace
+
 struct MediaControls::Impl {
   ComPtr<ISystemMediaTransportControls> controls;
   ComPtr<ISystemMediaTransportControls2> timeline;
@@ -53,18 +81,7 @@ struct MediaControls::Impl {
         Callback<Pressed>([hwnd](ISystemMediaTransportControls*, ISystemMediaTransportControlsButtonPressedEventArgs* args) {
           SystemMediaTransportControlsButton button;
           if (FAILED(args->get_Button(&button))) return S_OK;
-          MediaKey key = MediaKey::None;
-          switch (button) {
-            case SystemMediaTransportControlsButton_Play: key = MediaKey::Play; break;
-            case SystemMediaTransportControlsButton_Pause: key = MediaKey::Pause; break;
-            case SystemMediaTransportControlsButton_Stop: key = MediaKey::Stop; break;
-            case SystemMediaTransportControlsButton_Next: key = MediaKey::Next; break;
-            case SystemMediaTransportControlsButton_Previous: key = MediaKey::Previous; break;
-            case SystemMediaTransportControlsButton_FastForward: key = MediaKey::Forward; break;
-            case SystemMediaTransportControlsButton_Rewind: key = MediaKey::Back; break;
-            default: break;
-          }
-          PostMessageW(hwnd, WM_APP_MEDIA, WPARAM(key), 0);
+          PostMessageW(hwnd, WM_APP_MEDIA, WPARAM(keyOf(button)), 0);
           return S_OK;
         }).Get(),
         &pressed);
@@ -74,10 +91,47 @@ struct MediaControls::Impl {
         Callback<Moved>([hwnd](ISystemMediaTransportControls*, IPlaybackPositionChangeRequestedEventArgs* args) {
           ABI::Windows::Foundation::TimeSpan to{};
           if (SUCCEEDED(args->get_RequestedPlaybackPosition(&to)))
-            PostMessageW(hwnd, WM_APP_MEDIA, WPARAM(MediaKey::Seek), LPARAM(to.Duration / 10000));
+            PostMessageW(hwnd, WM_APP_MEDIA, WPARAM(MediaKey::Seek), LPARAM(to.Duration / kTicksPerMillisecond));
           return S_OK;
         }).Get(),
         &moved);
+  }
+
+  void enable() {
+    on = true;
+    controls->put_IsEnabled(TRUE);
+    controls->put_IsPlayEnabled(TRUE);
+    controls->put_IsPauseEnabled(TRUE);
+    controls->put_IsStopEnabled(TRUE);
+    controls->put_IsFastForwardEnabled(TRUE);
+    controls->put_IsRewindEnabled(TRUE);
+  }
+
+  void showTitle(const std::wstring& title) {
+    ComPtr<ISystemMediaTransportControlsDisplayUpdater> shown;
+    ComPtr<IVideoDisplayProperties> video;
+    if (SUCCEEDED(controls->get_DisplayUpdater(&shown)) && SUCCEEDED(shown->put_Type(MediaPlaybackType_Video)) &&
+        SUCCEEDED(shown->get_VideoProperties(&video))) {
+      video->put_Title(HStringReference(title.c_str(), unsigned(title.size())).Get());
+      video->put_Subtitle(HStringReference(L"Chrono").Get());
+      shown->Update();
+    }
+  }
+
+  void tellTimeline(const State& s) {
+    timeline->put_PlaybackRate(s.rate);
+    ComPtr<IInspectable> made;
+    ComPtr<ISystemMediaTransportControlsTimelineProperties> line;
+    if (FAILED(RoActivateInstance(
+            HStringReference(RuntimeClass_Windows_Media_SystemMediaTransportControlsTimelineProperties).Get(), &made)) ||
+        FAILED(made.As(&line)))
+      return;
+    line->put_StartTime(span(0));
+    line->put_MinSeekTime(span(0));
+    line->put_EndTime(span(s.duration));
+    line->put_MaxSeekTime(span(s.duration));
+    line->put_Position(span(std::min(s.duration, std::max(0.0, s.time))));
+    timeline->UpdateTimelineProperties(line.Get());
   }
 };
 
@@ -95,54 +149,23 @@ void MediaControls::update(HWND hwnd, const State& s) {
   if (!m.tried) m.start(hwnd);
   if (!m.controls) return;
   const bool fresh = !m.on;
-  if (fresh) {
-    m.on = true;
-    m.controls->put_IsEnabled(TRUE);
-    m.controls->put_IsPlayEnabled(TRUE);
-    m.controls->put_IsPauseEnabled(TRUE);
-    m.controls->put_IsStopEnabled(TRUE);
-    m.controls->put_IsFastForwardEnabled(TRUE);
-    m.controls->put_IsRewindEnabled(TRUE);
-  }
+  if (fresh) m.enable();
   if (fresh || s.neighbors != m.last.neighbors) {
     m.controls->put_IsNextEnabled(s.neighbors);
     m.controls->put_IsPreviousEnabled(s.neighbors);
     m.last.neighbors = s.neighbors;
   }
-  if (fresh || s.title != m.last.title) {
-    ComPtr<ISystemMediaTransportControlsDisplayUpdater> shown;
-    ComPtr<IVideoDisplayProperties> video;
-    if (SUCCEEDED(m.controls->get_DisplayUpdater(&shown)) && SUCCEEDED(shown->put_Type(MediaPlaybackType_Video)) &&
-        SUCCEEDED(shown->get_VideoProperties(&video))) {
-      video->put_Title(HStringReference(s.title.c_str(), unsigned(s.title.size())).Get());
-      video->put_Subtitle(HStringReference(L"Chrono").Get());
-      shown->Update();
-    }
-  }
+  if (fresh || s.title != m.last.title) m.showTitle(s.title);
   if (fresh || s.playing != m.last.playing)
     m.controls->put_PlaybackStatus(s.playing ? MediaPlaybackStatus_Playing : MediaPlaybackStatus_Paused);
-  // Windows carries the time on by itself: it is told when it jumps, and every few seconds.
   const double t = now(), expected = m.last.time + (m.last.playing ? (t - m.told) * m.last.rate : 0);
   const bool tell = fresh || s.title != m.last.title || s.playing != m.last.playing || s.rate != m.last.rate ||
-                    s.duration != m.last.duration || std::fabs(s.time - expected) > 1 || t - m.told > 5;
+                    s.duration != m.last.duration || std::fabs(s.time - expected) > kDrift || t - m.told > kRetell;
   if (!tell) return;
   m.last = s;
   m.told = t;
   if (!m.timeline || s.duration <= 0) return;
-  m.timeline->put_PlaybackRate(s.rate);
-  ComPtr<IInspectable> made;
-  ComPtr<ISystemMediaTransportControlsTimelineProperties> line;
-  if (FAILED(RoActivateInstance(
-          HStringReference(RuntimeClass_Windows_Media_SystemMediaTransportControlsTimelineProperties).Get(), &made)) ||
-      FAILED(made.As(&line)))
-    return;
-  auto span = [](double seconds) { return ABI::Windows::Foundation::TimeSpan{INT64(seconds * 1e7)}; };
-  line->put_StartTime(span(0));
-  line->put_MinSeekTime(span(0));
-  line->put_EndTime(span(s.duration));
-  line->put_MaxSeekTime(span(s.duration));
-  line->put_Position(span(std::min(s.duration, std::max(0.0, s.time))));
-  m.timeline->UpdateTimelineProperties(line.Get());
+  m.tellTimeline(s);
 }
 
 void MediaControls::clear() {

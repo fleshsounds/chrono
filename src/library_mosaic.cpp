@@ -1,18 +1,20 @@
 // The mosaic (Ajustes › Biblioteca › Miniaturas, "Mostrar las fotos enteras", on unless the user
 // turns it off): the photos in rows as wide as the page, each one in its own shape, in place of
-// cards all one size with their photos cut to fit. It comes from two prototypes of a new library,
-// which were taken out.
+// cards all one size with their photos cut to fit.
 #include "library.h"
 #include "library_look.h"
 
 namespace {
 
 constexpr float kGap = 10;  // between the mosaic's photos
+constexpr float kUnknownPhoto = 1.5f, kUnknownVideo = 16.f / 9;  // until its own shape is read
+// How much taller than the size picked a row may stay rather than take one more photo and be lower.
+constexpr float kTallRow = 1.35f;
 
 // A photo's width for its height, in the mosaic: its own, kept between a tall strip and a wide one.
 float shapeOf(const Card& c) {
-  const float own = c.shape > 0 ? c.shape : isVideo(c.file.ext) ? 16.f / 9 : 1.5f;
-  return std::clamp(own, 0.5f, 2.6f);
+  const float own = c.shape > 0 ? c.shape : isVideo(c.file.ext) ? kUnknownVideo : kUnknownPhoto;
+  return std::clamp(own, kTallestCard, kWidestCard);
 }
 
 }  // namespace
@@ -31,23 +33,10 @@ void Library::onShapes(Shapes::News* news) {
   relayMosaic();
 }
 
-// The rows laid out again once a shape is known. The rows above may change: what is on screen
-// stays where it is.
+// The rows laid out again once a shape is known.
 void Library::relayMosaic() {
-  const RectF content = contentRect();
-  int anchor = -1;
-  float before = 0;
-  for (size_t i = 0; i < cards_.size(); i++)
-    if (gridTop_ - content.y + cards_[i].y + cards_[i].h > scroll_) {
-      anchor = int(i);
-      before = cards_[i].y;
-      break;
-    }
-  layoutGrid();
-  if (anchor >= 0 && scroll_ > 0) {
-    const float moved = cards_[anchor].y - before;
-    if (std::fabs(moved) > 0.25f) scrollTo(float(scrollTween_.to) + moved, false);
-  }
+  layoutInPlace([] {});
+  followPress();
   dirty_ = true;
 }
 
@@ -56,9 +45,9 @@ void Library::relayMosaic() {
 void Library::layoutMosaic() {
   const RectF content = contentRect();
   const std::wstring& size = store().thumbs;
-  const float target = (size == L"small" ? 150.f : size == L"large" ? 290.f : 215.f) * (slim() ? 0.825f : 1);
-  const float s = gfx_.scale();
-  auto snap = [&](float v) { return std::round(v * s) / s; };
+  const float target = bySize(size, 150.f, 215.f, 290.f) * (slim() ? kSlimCards : 1);
+  const float scale = gfx_.scale();
+  auto snap = [&](float v) { return std::round(v * scale) / scale; };  // to whole pixels
   // (What asks how large a card usually is: the first photos' rise, a page of the keys.)
   cardHeight_ = target;
   colWidth_ = target * 1.4f;
@@ -92,7 +81,7 @@ void Library::layoutMosaic() {
         continue;
       }
       // With this photo the row is lower than the size picked, without it taller: whichever is closer.
-      if (i > from && last - target < target - h && last < target * 1.35f) {
+      if (i > from && last - target < target - h && last < target * kTallRow) {
         place(i, last, true);
         sum = shapeOf(cards_[i]);
         last = avail / sum;
@@ -111,9 +100,9 @@ void Library::layoutMosaic() {
   const float avail = std::max(120.f, content.w - padLeft() - padRight());
   rows(avail);
   bannerH_ = bannerHeight();
-  const float above = titleEnd() + (bannerH_ > 0 ? bannerH_ + 20 : 0);
+  const float above = titleEnd() + bannerRoom();
   overflow_ = above + gridHeight_ + padBottom() > content.h;
-  if (overflow_) rows(avail - 14);  // the scroll bar takes its lane
+  if (overflow_) rows(avail - kScrollLane);  // the scroll bar takes its lane
   gridTop_ = content.y + above;
 }
 

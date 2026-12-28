@@ -8,7 +8,7 @@ ManifestDPIAware true
 SetCompressor /SOLID lzma
 RequestExecutionLevel user
 
-!define VERSION "2.0.2"
+!define VERSION "2.1.0"
 !define EXE "chrono-viewer.exe"
 !ifdef TEST
   !define ROOT "Software\${TEST}\"
@@ -37,7 +37,7 @@ InstallDirRegKey HKCU "${OWN}" ""
 VIProductVersion "${VERSION}.0"
 VIAddVersionKey /LANG=0 "ProductName" "Chrono"
 VIAddVersionKey /LANG=0 "CompanyName" "UMA Applications"
-VIAddVersionKey /LANG=0 "FileDescription" "Instalador de Chrono"
+VIAddVersionKey /LANG=0 "FileDescription" "Chrono installer"
 VIAddVersionKey /LANG=0 "FileVersion" "${VERSION}"
 VIAddVersionKey /LANG=0 "ProductVersion" "${VERSION}"
 VIAddVersionKey /LANG=0 "LegalCopyright" "UMA Applications"
@@ -48,39 +48,40 @@ VIAddVersionKey /LANG=0 "LegalCopyright" "UMA Applications"
 !define MUI_HEADERIMAGE_BITMAP "header.bmp"
 !define MUI_WELCOMEFINISHPAGE_BITMAP "sidebar.bmp"
 !define MUI_ABORTWARNING
-!define MUI_ABORTWARNING_TEXT "¿Querés salir sin instalar Chrono?"
+!define MUI_ABORTWARNING_TEXT "Quit without installing Chrono?"
 
 !define MUI_WELCOMEPAGE_TITLE "Chrono ${VERSION}"
-!define MUI_WELCOMEPAGE_TEXT "Se va a instalar Chrono, el visor de fotos y videos.$\r$\n$\r$\nSi ya tenés una versión anterior, esta la reemplaza."
+!define MUI_WELCOMEPAGE_TEXT "This will install Chrono, the photo and video viewer.$\r$\n$\r$\nIf you have an earlier version, this one replaces it."
 !insertmacro MUI_PAGE_WELCOME
-!define MUI_PAGE_HEADER_TEXT "Carpeta"
-!define MUI_PAGE_HEADER_SUBTEXT "Elegí dónde instalar Chrono."
-!define MUI_DIRECTORYPAGE_TEXT_TOP "Chrono se instala en esta carpeta. Para usar otra, elegila con Examinar."
+!define MUI_PAGE_HEADER_TEXT "Folder"
+!define MUI_PAGE_HEADER_SUBTEXT "Choose where to install Chrono."
+!define MUI_DIRECTORYPAGE_TEXT_TOP "Chrono will be installed in this folder. To use another one, pick it with Browse."
 !insertmacro MUI_PAGE_DIRECTORY
-!define MUI_PAGE_HEADER_TEXT "Instalando"
-!define MUI_PAGE_HEADER_SUBTEXT "Chrono se está instalando."
-!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "Listo"
-!define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "Chrono quedó instalado."
+!define MUI_PAGE_HEADER_TEXT "Installing"
+!define MUI_PAGE_HEADER_SUBTEXT "Chrono is being installed."
+!define MUI_INSTFILESPAGE_FINISHHEADER_TEXT "Done"
+!define MUI_INSTFILESPAGE_FINISHHEADER_SUBTEXT "Chrono is installed."
 !insertmacro MUI_PAGE_INSTFILES
-!define MUI_FINISHPAGE_TITLE "Chrono quedó instalado"
-!define MUI_FINISHPAGE_TEXT "Ya podés abrir tus fotos y videos con Chrono."
+!define MUI_FINISHPAGE_TITLE "Chrono is installed"
+!define MUI_FINISHPAGE_TEXT "You can now open your photos and videos with Chrono."
 !define MUI_FINISHPAGE_RUN "$INSTDIR\${EXE}"
-!define MUI_FINISHPAGE_RUN_TEXT "Abrir Chrono"
+!define MUI_FINISHPAGE_RUN_TEXT "Open Chrono"
 !define MUI_FINISHPAGE_SHOWREADME ""
-!define MUI_FINISHPAGE_SHOWREADME_TEXT "Crear un acceso directo en el escritorio"
+!define MUI_FINISHPAGE_SHOWREADME_TEXT "Create a desktop shortcut"
 !define MUI_FINISHPAGE_SHOWREADME_FUNCTION DesktopShortcut
 !define MUI_FINISHPAGE_SHOWREADME_NOTCHECKED
 !insertmacro MUI_PAGE_FINISH
 
 UninstPage custom un.AskPage un.AskLeave
-!define MUI_PAGE_HEADER_TEXT "Desinstalando"
-!define MUI_PAGE_HEADER_SUBTEXT "Chrono se está quitando de esta computadora."
-!define MUI_UNINSTFILESPAGE_FINISHHEADER_TEXT "Listo"
+!define MUI_PAGE_HEADER_TEXT "Uninstalling"
+!define MUI_PAGE_HEADER_SUBTEXT "Chrono is being removed from this computer."
+!define MUI_UNINSTFILESPAGE_FINISHHEADER_TEXT "Done"
 !insertmacro MUI_UNPAGE_INSTFILES
 
-!insertmacro MUI_LANGUAGE "Spanish"
+!insertmacro MUI_LANGUAGE "English"
 
-; What Chrono opens. The same lists are in src/image.cpp.
+; What Chrono opens. The same lists are in src/image.cpp. (Once Chrono runs in Spanish it writes the names
+; below in Spanish: nameInWindows, src/actions.cpp.)
 !macro EachType DO
   !insertmacro ${DO} "jpg" "Image"
   !insertmacro ${DO} "jpeg" "Image"
@@ -114,7 +115,7 @@ UninstPage custom un.AskPage un.AskLeave
   WriteRegStr HKCU "${CLASSES}\.${EXT}\OpenWithProgids" "UMA.Chrono.${KIND}" ""
   WriteRegStr HKCU "${CLASSES}\Applications\${EXE}\SupportedTypes" ".${EXT}" ""
   WriteRegStr HKCU "${OWN}\Capabilities\FileAssociations" ".${EXT}" "UMA.Chrono.${KIND}"
-  WriteRegStr HKCU "${CLASSES}\SystemFileAssociations\.${EXT}\shell\Chrono" "" "Abrir con Chrono"
+  WriteRegStr HKCU "${CLASSES}\SystemFileAssociations\.${EXT}\shell\Chrono" "" "Open with Chrono"
   WriteRegStr HKCU "${CLASSES}\SystemFileAssociations\.${EXT}\shell\Chrono" "Icon" '"$INSTDIR\${EXE}",0'
   WriteRegStr HKCU "${CLASSES}\SystemFileAssociations\.${EXT}\shell\Chrono\command" "" '"$INSTDIR\${EXE}" "%1"'
 !macroend
@@ -138,38 +139,60 @@ UninstPage custom un.AskPage un.AskLeave
   WriteRegStr HKCU "${CLASSES}\UMA.Chrono.${KIND}" "" "${NAME}"
   WriteRegStr HKCU "${CLASSES}\UMA.Chrono.${KIND}\DefaultIcon" "" '"$INSTDIR\${EXE}",0'
   WriteRegStr HKCU "${CLASSES}\UMA.Chrono.${KIND}\Application" "ApplicationName" "Chrono"
-  WriteRegStr HKCU "${CLASSES}\UMA.Chrono.${KIND}\Application" "ApplicationDescription" "Visor de fotos y videos"
+  WriteRegStr HKCU "${CLASSES}\UMA.Chrono.${KIND}\Application" "ApplicationDescription" "Photo and video viewer"
   WriteRegStr HKCU "${CLASSES}\UMA.Chrono.${KIND}\Application" "ApplicationIcon" '"$INSTDIR\${EXE}",0'
   WriteRegStr HKCU "${CLASSES}\UMA.Chrono.${KIND}\shell\open\command" "" '"$INSTDIR\${EXE}" "%1"'
 !macroend
 
-; Waits for Chrono to be closed: its file cannot be written while it runs.
+; Waits for the Chrono in the folder $1 to be closed: its file cannot be written while it runs.
 !macro WaitClosed UN
 Function ${UN}WaitClosed
   again:
-  ${IfNot} ${FileExists} "$INSTDIR\${EXE}"
+  ${IfNot} ${FileExists} "$1\${EXE}"
     Return
   ${EndIf}
   ClearErrors
-  FileOpen $0 "$INSTDIR\${EXE}" a
+  FileOpen $0 "$1\${EXE}" a
   ${IfNot} ${Errors}
     FileClose $0
     Return
   ${EndIf}
-  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Chrono está abierto. Cerralo y tocá Reintentar." /SD IDCANCEL IDRETRY again
+  MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "Chrono is open. Close it and press Retry." /SD IDCANCEL IDRETRY again
   SetErrorLevel 1
-  Abort "Chrono está abierto."
+  Abort "Chrono is open."
 FunctionEnd
 !macroend
 !insertmacro WaitClosed ""
 !insertmacro WaitClosed "un."
 
+; Chrono's own files in a folder, and the folder when nothing else is there.
+!macro RemoveFiles FOLDER
+  Delete "${FOLDER}\${EXE}"
+  Delete "${FOLDER}\libmpv-2.dll"
+  Delete "${FOLDER}\licencias\AVISO-DE-TERCEROS.txt"
+  Delete "${FOLDER}\licencias\opus.txt"
+  Delete "${FOLDER}\licencias\lgpl-2.1.txt"
+  Delete "${FOLDER}\licencias\lgpl-3.0.txt"
+  Delete "${FOLDER}\licencias\gpl-3.0.txt"
+  Delete "${FOLDER}\uninstall.exe"
+  RMDir "${FOLDER}\licencias"
+  RMDir "${FOLDER}"
+!macroend
+
+; What only Chrono 1 used.
+!macro RemoveChrono1Files FOLDER
+  Delete "${FOLDER}\ffmpeg.exe"
+  Delete "${FOLDER}\chrono-genesis-*.ico"
+!macroend
+
 Function .onInit
   ${IfNot} ${AtLeastWin10}
-    MessageBox MB_ICONSTOP "Chrono necesita Windows 10 o posterior." /SD IDOK
+    MessageBox MB_ICONSTOP "Chrono needs Windows 10 or later." /SD IDOK
     Abort
   ${EndIf}
 FunctionEnd
+
+Var Earlier  ; the folder of the Chrono that is installed, when it is another one
 
 Section
   !ifdef TEST
@@ -179,8 +202,30 @@ Section
       Abort
     ${EndIf}
   !endif
+  StrCpy $1 $INSTDIR
   Call WaitClosed
   SetOutPath "$INSTDIR"
+  ReadRegStr $Earlier HKCU "${OWN}" ""
+  ${If} $Earlier != ""
+    ; The same folder may go by two names: a file put in this one shows in the other then.
+    FileOpen $0 "$INSTDIR\chrono-setup.tmp" w
+    FileClose $0
+    ${If} ${FileExists} "$Earlier\chrono-setup.tmp"
+    ${OrIfNot} ${FileExists} "$Earlier\${EXE}"
+      StrCpy $Earlier ""
+    ${EndIf}
+    Delete "$INSTDIR\chrono-setup.tmp"
+  ${EndIf}
+  ${If} $Earlier != ""
+    StrCpy $1 $Earlier
+    Call WaitClosed
+  ${EndIf}
+  ${If} ${FileExists} "$INSTDIR\${EXE}"
+    !insertmacro RemoveChrono1Files "$INSTDIR"
+  ${Else}
+    ; With no Chrono in the folder, a file of the same name is someone else's.
+    Rename "$INSTDIR\libmpv-2.dll" "$INSTDIR\libmpv-2.dll.old"
+  ${EndIf}
   File "/oname=${EXE}" "..\build\Chrono.exe"
   File "..\build\libmpv-2.dll"
   SetOutPath "$INSTDIR\licencias"
@@ -190,19 +235,16 @@ Section
   File "licencias\lgpl-3.0.txt"
   File "licencias\gpl-3.0.txt"
   SetOutPath "$INSTDIR"
-  ; What only Chrono 1 used.
-  Delete "$INSTDIR\ffmpeg.exe"
-  Delete "$INSTDIR\chrono-genesis-*.ico"
   WriteUninstaller "$INSTDIR\uninstall.exe"
 
-  !insertmacro AddKind "Image" "Imagen de Chrono"
-  !insertmacro AddKind "Video" "Video de Chrono"
+  !insertmacro AddKind "Image" "Chrono image"
+  !insertmacro AddKind "Video" "Chrono video"
   WriteRegStr HKCU "${CLASSES}\Applications\${EXE}" "FriendlyAppName" "Chrono"
   WriteRegStr HKCU "${CLASSES}\Applications\${EXE}\DefaultIcon" "" '"$INSTDIR\${EXE}",0'
   WriteRegStr HKCU "${CLASSES}\Applications\${EXE}\shell\open\command" "" '"$INSTDIR\${EXE}" "%1"'
   WriteRegStr HKCU "${OWN}" "" "$INSTDIR"
   WriteRegStr HKCU "${OWN}\Capabilities" "ApplicationName" "Chrono"
-  WriteRegStr HKCU "${OWN}\Capabilities" "ApplicationDescription" "Visor de fotos y videos"
+  WriteRegStr HKCU "${OWN}\Capabilities" "ApplicationDescription" "Photo and video viewer"
   WriteRegStr HKCU "${OWN}\Capabilities" "ApplicationIcon" '"$INSTDIR\${EXE}",0'
   WriteRegStr HKCU "${ROOT}Software\RegisteredApplications" "Chrono" "Software\UMA Applications\Chrono\Capabilities"
   !insertmacro EachType AddType
@@ -220,6 +262,16 @@ Section
   WriteRegDWORD HKCU "${UNINSTALL}" "NoRepair" 1
   ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
   WriteRegDWORD HKCU "${UNINSTALL}" "EstimatedSize" $0
+  ; The copy in the other folder goes once this one is in place, and nothing points to it.
+  ${If} $Earlier != ""
+    !insertmacro RemoveChrono1Files "$Earlier"
+    !insertmacro RemoveFiles "$Earlier"
+    !ifndef TEST
+      ${If} ${FileExists} "$DESKTOP\Chrono.lnk"
+        CreateShortcut "$DESKTOP\Chrono.lnk" "$INSTDIR\${EXE}"
+      ${EndIf}
+    !endif
+  ${EndIf}
   !ifndef TEST
     CreateShortcut "$SMPROGRAMS\Chrono.lnk" "$INSTDIR\${EXE}"
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
@@ -235,15 +287,15 @@ Var Forget
 Var ForgetBox
 
 Function un.AskPage
-  !insertmacro MUI_HEADER_TEXT "Desinstalar Chrono" "Se va a quitar Chrono de esta computadora."
+  !insertmacro MUI_HEADER_TEXT "Uninstall Chrono" "Chrono will be removed from this computer."
   nsDialogs::Create 1018
   Pop $0
-  ${NSD_CreateLabel} 0 0 100% 24u "Tus fotos y videos no se tocan."
+  ${NSD_CreateLabel} 0 0 100% 24u "Your photos and videos are not touched."
   Pop $0
-  ${NSD_CreateCheckbox} 0 30u 100% 12u "Borrar también mis favoritos, álbumes, recientes y ajustes"
+  ${NSD_CreateCheckbox} 0 30u 100% 12u "Also delete my favorites, albums, recents and settings"
   Pop $ForgetBox
   GetDlgItem $0 $HWNDPARENT 1
-  SendMessage $0 ${WM_SETTEXT} 0 "STR:Desinstalar"
+  SendMessage $0 ${WM_SETTEXT} 0 "STR:Uninstall"
   nsDialogs::Show
 FunctionEnd
 
@@ -252,17 +304,9 @@ Function un.AskLeave
 FunctionEnd
 
 Section "Uninstall"
+  StrCpy $1 $INSTDIR
   Call un.WaitClosed
-  Delete "$INSTDIR\${EXE}"
-  Delete "$INSTDIR\libmpv-2.dll"
-  Delete "$INSTDIR\licencias\AVISO-DE-TERCEROS.txt"
-  Delete "$INSTDIR\licencias\opus.txt"
-  Delete "$INSTDIR\licencias\lgpl-2.1.txt"
-  Delete "$INSTDIR\licencias\lgpl-3.0.txt"
-  Delete "$INSTDIR\licencias\gpl-3.0.txt"
-  Delete "$INSTDIR\uninstall.exe"
-  RMDir "$INSTDIR\licencias"
-  RMDir "$INSTDIR"  ; only when nothing else is there
+  !insertmacro RemoveFiles "$INSTDIR"
 
   !insertmacro EachType RemoveType
   DeleteRegKey HKCU "${CLASSES}\UMA.Chrono.Image"
@@ -280,6 +324,22 @@ Section "Uninstall"
       RMDir "$APPDATA\UMA Applications"
       RMDir "$LOCALAPPDATA\UMA Applications"
       DeleteRegKey HKCU "Software\UMA Applications\Chrono 2"
+    ${Else}
+      ; The thumbnails go all the same (up to 1 GB, and they can be made again), but not the wallpaper
+      ; Chrono made, which Windows may be showing.
+      StrCpy $3 "$LOCALAPPDATA\UMA Applications\Chrono 2"
+      FindFirst $0 $1 "$3\cache\*.*"
+      ${DoUntil} $1 == ""
+        StrCpy $2 $1 17
+        ${If} $2 != "fondo-de-pantalla"
+          Delete "$3\cache\$1"
+        ${EndIf}
+        FindNext $0 $1
+      ${Loop}
+      FindClose $0
+      RMDir "$3\cache"
+      RMDir "$3"
+      RMDir "$LOCALAPPDATA\UMA Applications"
     ${EndIf}
     System::Call 'shell32::SHChangeNotify(i 0x08000000, i 0, p 0, p 0)'
   !endif

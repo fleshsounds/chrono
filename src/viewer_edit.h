@@ -21,14 +21,14 @@ struct EditPhoto {
 // What a worker of the editor has to say.
 struct EditNews {
   enum Kind {
-    About,     // whether the photo on show has an original kept, and whether it moves
+    About,     // whether the photo on show has an original kept, moves, or has more pages
     Opened,    // the photo is ready to edit
     Saved,     // written, over the photo or as a copy
     Restored,  // the original is back in its place
   } kind;
   uint64_t ticket = 0;
   std::wstring path, error;
-  bool original = false, animated = false;
+  bool original = false, animated = false, severalPages = false;
   std::shared_ptr<EditPhoto> photo;
 };
 
@@ -52,7 +52,7 @@ struct EditBall {
 
 struct Editor {
   Entry file;
-  bool replaceable = true;  // an AVIF is only saved as a copy
+  bool replaceable = true;  // an AVIF, or a TIFF of several pages, is only saved as a copy
   uint64_t ticket = 0;
   std::shared_ptr<EditPhoto> photo;  // once read
   bool ready = false;                // the edit took the photo's place

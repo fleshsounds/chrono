@@ -1,17 +1,28 @@
 #include "mpv.h"
 
-#include <mutex>
-
 namespace mpv {
 
-const wchar_t* kMissing = L"Falta el motor de video de Chrono. Reinstalá la aplicación.";
+namespace {
+
+constexpr DWORD kLongestPath = 32768;  // Windows' own limit, in characters
+
+// What a map of properties holds under a key.
+const Node* find(const Node& map, const char* key) {
+  if (map.format != kMap || !map.u.list) return nullptr;
+  for (int i = 0; i < map.u.list->num; i++)
+    if (!strcmp(map.u.list->keys[i], key)) return &map.u.list->values[i];
+  return nullptr;
+}
+
+}  // namespace
+
 
 const Api* api() {
   static Api table{};
   static const bool ok = [] {
-    wchar_t exe[32768];
-    const DWORD n = GetModuleFileNameW(nullptr, exe, 32768);
-    if (!n || n >= 32768) return false;
+    wchar_t exe[kLongestPath];
+    const DWORD n = GetModuleFileNameW(nullptr, exe, kLongestPath);
+    if (!n || n >= kLongestPath) return false;
     std::wstring path(exe, n);
     path = path.substr(0, path.find_last_of(L'\\') + 1) + L"libmpv-2.dll";
     // Only the one beside Chrono, never another found on the PATH.
@@ -70,13 +81,6 @@ Handle* open(std::initializer_list<std::pair<const char*, const char*>> more) {
     return nullptr;
   }
   return h;
-}
-
-const Node* find(const Node& map, const char* key) {
-  if (map.format != kMap || !map.u.list) return nullptr;
-  for (int i = 0; i < map.u.list->num; i++)
-    if (!strcmp(map.u.list->keys[i], key)) return &map.u.list->values[i];
-  return nullptr;
 }
 
 std::wstring text(const Node& map, const char* key) {

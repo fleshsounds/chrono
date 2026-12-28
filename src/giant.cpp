@@ -12,10 +12,30 @@ namespace {
 std::atomic<int> gThreads{0};
 std::atomic<WPARAM> gNextId{1};
 
+// How long waitAll gives the threads to end: this many naps of this many milliseconds.
+constexpr int kEndNaps = 200;
+constexpr DWORD kEndNap = 10;
+
 struct Level {
   UINT w = 0, h = 0;
   uint8_t* at = nullptr;
 };
+
+// `bytes` of memory of Windows' own, paged out if it has to; where there is no room for that, of a
+// file that goes with the program. Null when neither can be had.
+HANDLE mapMemory(uint64_t bytes) {
+  HANDLE mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, DWORD(bytes >> 32),
+                                      DWORD(bytes), nullptr);
+  if (mapping) return mapping;
+  wchar_t folder[MAX_PATH + 1], name[MAX_PATH + 1];
+  if (!GetTempPathW(MAX_PATH, folder) || !GetTempFileNameW(folder, L"chr", 0, name)) return nullptr;
+  HANDLE file = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
+                            FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
+  if (file == INVALID_HANDLE_VALUE) return nullptr;
+  mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE, DWORD(bytes >> 32), DWORD(bytes), nullptr);
+  CloseHandle(file);  // (the mapping keeps it; it is deleted with it)
+  return mapping;
+}
 }  // namespace
 
 struct Giant::State {
@@ -26,7 +46,7 @@ struct Giant::State {
   uint8_t* base = nullptr;
   std::vector<Level> levels;
   std::atomic<UINT> rows{0};  // rows of the full size read so far, with their halves made
-  std::atomic<bool> stop{false}, failed{false};
+  std::atomic<bool> stop{false};
   std::mutex m;
   std::condition_variable wake;
   std::vector<TileKey> wanted;
@@ -73,7 +93,6 @@ struct Giant::State {
           rows.store(end);
           wake.notify_all();
         });
-    if (!ok && !stop) failed = true;
     logLine("giant: %u x %u in %d levels, %s after %.2f s", w, h, int(levels.size()),
             ok ? "read" : stop ? "left" : "failed", now() - began);
     wake.notify_all();
@@ -102,25 +121,31 @@ struct Giant::State {
         wanted.erase(wanted.begin() + found);
         sent.insert(key);
       }
-      const Level& lv = levels[key.level];
-      const UINT x0 = UINT(key.x) * kTile, y0 = UINT(key.y) * kTile;
-      auto* t = new Tile;
-      t->key = key;
-      t->left = x0 ? 1 : 0;
-      t->top = y0 ? 1 : 0;
-      const UINT x1 = std::min(lv.w, x0 + kTile + 1), y1 = std::min(lv.h, y0 + kTile + 1);
-      t->w = x1 - (x0 - t->left);
-      t->h = y1 - (y0 - t->top);
-      t->bgra.resize(size_t(t->w) * t->h * 4);
-      for (UINT r = 0; r < t->h; r++)
-        memcpy(t->bgra.data() + size_t(r) * t->w * 4,
-               lv.at + (size_t(y0 - t->top + r) * lv.w + (x0 - t->left)) * 4, size_t(t->w) * 4);
+      Tile* t = cut(key);
       if (stop || !PostMessageW(hwnd, WM_APP_TILE, id, reinterpret_cast<LPARAM>(t))) {
         delete t;
         std::lock_guard<std::mutex> lock(m);
         sent.erase(key);
       }
     }
+  }
+
+  // The piece copied out of its level, with its rim.
+  Tile* cut(const TileKey& key) const {
+    const Level& lv = levels[key.level];
+    const UINT x0 = UINT(key.x) * kTile, y0 = UINT(key.y) * kTile;
+    auto* t = new Tile;
+    t->key = key;
+    t->left = x0 ? 1 : 0;
+    t->top = y0 ? 1 : 0;
+    const UINT x1 = std::min(lv.w, x0 + kTile + 1), y1 = std::min(lv.h, y0 + kTile + 1);
+    t->w = x1 - (x0 - t->left);
+    t->h = y1 - (y0 - t->top);
+    t->bgra.resize(size_t(t->w) * t->h * 4);
+    for (UINT r = 0; r < t->h; r++)
+      memcpy(t->bgra.data() + size_t(r) * t->w * 4, lv.at + (size_t(y0 - t->top + r) * lv.w + (x0 - t->left)) * 4,
+             size_t(t->w) * 4);
+    return t;
   }
 };
 
@@ -138,21 +163,7 @@ Giant::Giant(HWND hwnd, const std::wstring& path, UINT width, UINT height, UINT 
     levels.push_back({w, h, nullptr});
     bytes += uint64_t(w) * h * 4;
   }
-  // Memory of Windows' own, paged out if it has to; where there is no room for that, a file that
-  // goes with the program.
-  s.mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE | SEC_COMMIT, DWORD(bytes >> 32),
-                                 DWORD(bytes), nullptr);
-  if (!s.mapping) {
-    wchar_t folder[MAX_PATH + 1], name[MAX_PATH + 1];
-    if (GetTempPathW(MAX_PATH, folder) && GetTempFileNameW(folder, L"chr", 0, name)) {
-      HANDLE file = CreateFileW(name, GENERIC_READ | GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS,
-                                FILE_ATTRIBUTE_TEMPORARY | FILE_FLAG_DELETE_ON_CLOSE, nullptr);
-      if (file != INVALID_HANDLE_VALUE) {
-        s.mapping = CreateFileMappingW(file, nullptr, PAGE_READWRITE, DWORD(bytes >> 32), DWORD(bytes), nullptr);
-        CloseHandle(file);  // (the mapping keeps it; it is deleted with it)
-      }
-    }
-  }
+  s.mapping = mapMemory(bytes);
   if (s.mapping) s.base = static_cast<uint8_t*>(MapViewOfFile(s.mapping, FILE_MAP_ALL_ACCESS, 0, 0, 0));
   if (!s.base) return;
   uint8_t* at = s.base;
@@ -189,7 +200,6 @@ Giant::~Giant() {
 int Giant::levels() const { return int(state_->levels.size()); }
 UINT Giant::widthOf(int level) const { return state_->levels[level].w; }
 UINT Giant::heightOf(int level) const { return state_->levels[level].h; }
-bool Giant::failed() const { return state_->failed; }
 
 void Giant::want(const std::vector<TileKey>& keys) {
   {
@@ -212,5 +222,5 @@ void Giant::forget() {
 }
 
 void Giant::waitAll() {
-  for (int i = 0; i < 200 && gThreads > 0; i++) Sleep(10);
+  for (int i = 0; i < kEndNaps && gThreads > 0; i++) Sleep(kEndNap);
 }

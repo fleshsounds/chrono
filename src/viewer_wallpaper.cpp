@@ -13,6 +13,9 @@
 
 namespace {
 
+constexpr float kWallRoom = 32;      // around the frame, inside the stage
+constexpr float kWallShade = 0.55f;  // the black over what lies outside the frame
+
 Bubble wallBubble(Act act, int index, const char* icon, const wchar_t* tip) {
   Bubble b;
   b.act = act;
@@ -46,12 +49,7 @@ void Viewer::startWallpaper() {
   }
   if (!canWallpaper()) return;
   leaveCompare();
-  // A photo still on its way in lands.
-  if (flight_.active) {
-    flight_.active = false;
-    scrim_.set(1);
-    entered();
-  }
+  land();
   stopMotion();
   if (menu_.isOpen()) menu_.close();
   if (playing_) toggleSlideshow();
@@ -64,7 +62,8 @@ void Viewer::startWallpaper() {
   const double w = mi.rcMonitor.right - mi.rcMonitor.left, h = mi.rcMonitor.bottom - mi.rcMonitor.top;
   wall_ = Wall{};
   wall_.on = true;
-  wall_.shape = w > 0 && h > 0 ? w / h : 16.0 / 9;
+  wall_.turnedBefore = rotation_;
+  if (w > 0 && h > 0) wall_.shape = w / h;
   wall_.in.play(0, 1, 0.25, kEase);  // as the editor's crop frame comes
   fit();
   buildWallBubbles();
@@ -75,6 +74,7 @@ void Viewer::startWallpaper() {
 void Viewer::leaveWallpaper() {
   if (!wall_.on) return;
   stopMotion();
+  rotation_ = wall_.turnedBefore;  // (a turn in the frame is the wallpaper's, not the viewer's)
   wall_ = Wall{};
   hideTip();
   fit();  // back to the middle of the whole window
@@ -87,31 +87,39 @@ void Viewer::leaveWallpaper() {
 
 void Viewer::setWallpaperNow() {
   if (!wall_.on) return;
+  // The part is the one the frame comes to rest on, however soon Enter was pressed.
+  dropDrag();
+  settle();
   const int turn = ((rotation_ / 90) % 4 + 4) % 4;
-  actions::WallPart part{0, 0, 1, 1, turn};
-  if (wall_.fill) {
-    // The part the frame shows, once the photo stops: at the zoom it goes to, kept covering it.
-    const RectF f = wallFrame(), st = stage();
-    const float s = std::max(target_, fitScale());
-    const float w = (swapped() ? baseH() : baseW()) * s, h = (swapped() ? baseW() : baseH()) * s;
-    const float lx = std::max(0.f, (w - f.w) / 2), ly = std::max(0.f, (h - f.h) / 2);
-    const float px = std::clamp(pos_.x, -lx, lx), py = std::clamp(pos_.y, -ly, ly);
-    const float left = st.cx() + px - w / 2, top = st.cy() + py - h / 2;
-    part.w = std::min(1.0, double(f.w) / w);
-    part.h = std::min(1.0, double(f.h) / h);
-    part.x = std::clamp(double(f.x - left) / w, 0.0, 1 - part.w);
-    part.y = std::clamp(double(f.y - top) / h, 0.0, 1 - part.h);
-  }
+  actions::WallPart part = wall_.fill ? framedPart() : actions::WallPart{};
+  part.turn = turn;
   const bool fill = wall_.fill;
   const std::wstring path = current_.path;
   leaveWallpaper();
-  notify(L"Estableciendo el fondo de pantalla…", 2);
+  notify(say::settingWallpaper(), NoticeKind::Busy);
   // The whole photo as it is goes to Windows as it is; a part (or the photo turned) is cut out.
   if (!fill && turn == 0 && !GetEnvironmentVariableW(L"CHRONO2_WALLPAPER_TO", nullptr, 0))
     actions::setWallpaper(hwnd_, path);
   else
     actions::setWallpaperPart(hwnd_, path, part, !fill);
   wake();
+}
+
+// The part of the photo the frame shows, as shares of its upright box, kept covering the frame. (The
+// photo is still by then.)
+actions::WallPart Viewer::framedPart() const {
+  actions::WallPart part;
+  const RectF f = wallFrame(), st = stage();
+  const float s = std::max(target_, fitScale());
+  const float w = (swapped() ? baseH() : baseW()) * s, h = (swapped() ? baseW() : baseH()) * s;
+  const float lx = std::max(0.f, (w - f.w) / 2), ly = std::max(0.f, (h - f.h) / 2);
+  const float px = std::clamp(pos_.x, -lx, lx), py = std::clamp(pos_.y, -ly, ly);
+  const float left = st.cx() + px - w / 2, top = st.cy() + py - h / 2;
+  part.w = std::min(1.0, double(f.w) / w);
+  part.h = std::min(1.0, double(f.h) / h);
+  part.x = std::clamp(double(f.x - left) / w, 0.0, 1 - part.w);
+  part.y = std::clamp(double(f.y - top) / h, 0.0, 1 - part.h);
+  return part;
 }
 
 // «Rellenar pantalla» or «Toda la foto»: the photo goes back to the middle, filling the frame or whole.
@@ -137,22 +145,23 @@ void Viewer::buildWallBubbles() {
   hovered_ = pressed_ = nullptr;
   focus_ = -1;
   hideTip();
-  bubbles_ = {wallPill(Act::WallFill, 0, "scan", L"Rellenar pantalla"),
-              wallPill(Act::WallWhole, 1, "image", L"Toda la foto"),
-              wallBubble(Act::WallTurn, 2, "rotate_cw", L"Girar (R)"),
-              wallBubble(Act::WallCancel, 3, "x", L"Cancelar (Esc)"),
-              wallPill(Act::WallSet, 4, "monitor", L"Establecer fondo")};
+  bubbles_ = {wallPill(Act::WallFill, 0, "scan", say::fillScreen()),
+              wallPill(Act::WallWhole, 1, "image", say::wholePhoto()),
+              wallBubble(Act::WallTurn, 2, "rotate_cw", say::turnTip()),
+              wallBubble(Act::WallCancel, 3, "x", say::cancelTip()),
+              wallPill(Act::WallSet, 4, "monitor", say::setIt())};
+  // A pill fits its icon and its label, 6 px apart, with its padding either side.
   for (auto& b : bubbles_) {
     if (!b.pill) continue;
     b.h = 34;
-    b.w = 2 * 15 + gfx_.textWidth(b.text, b.textSize, Weight::Semibold) + 15 + 6;
+    b.w = 2 * 15 + gfx_.textWidth(b.text, b.textSize, Weight::Semibold) + b.iconSize + 6;
   }
   Bubble& orb = bubbles_[4];
   orb.orb = true;
   orb.h = 44;
   orb.textSize = 13;
   orb.iconSize = 17;
-  orb.w = 2 * 20 + gfx_.textWidth(orb.text, orb.textSize, Weight::Semibold) + 17 + 6;
+  orb.w = 2 * 20 + gfx_.textWidth(orb.text, orb.textSize, Weight::Semibold) + orb.iconSize + 6;
   bubbles_[3].iconSize = 17;
 }
 
@@ -160,8 +169,7 @@ void Viewer::buildWallBubbles() {
 // photo centered on the stage is centered in it).
 RectF Viewer::wallFrame() const {
   const RectF st = stage();
-  const float room = 32;
-  const float aw = std::max(1.f, st.w - 2 * room), ah = std::max(1.f, st.h - 2 * room);
+  const float aw = std::max(1.f, st.w - 2 * kWallRoom), ah = std::max(1.f, st.h - 2 * kWallRoom);
   const float shape = float(wall_.shape);
   const float w = std::min(aw, ah * shape), h = w / shape;
   const float s = gfx_.scale();
@@ -241,7 +249,7 @@ void Viewer::drawWall(double t) {
   const RectF& f = wall_.frame;
   const float W = gfx_.widthDip(), H = gfx_.heightDip();
   auto fill = [&](float x0, float y0, float x1, float y1) {
-    if (x1 > x0 && y1 > y0) dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), gfx_.solid(rgba(0, 0, 0, .55f * in)));
+    if (x1 > x0 && y1 > y0) dc->FillRectangle(D2D1::RectF(x0, y0, x1, y1), gfx_.solid(rgba(0, 0, 0, kWallShade * in)));
   };
   fill(0, 0, W, f.y);
   fill(0, f.bottom(), W, H);

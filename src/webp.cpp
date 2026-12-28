@@ -9,6 +9,14 @@
 
 namespace {
 
+constexpr uint32_t kMaxSide = 16384;  // VP8L keeps the width and the height in 14 bits
+constexpr uint32_t kSignature = 0x2f;
+// The green alphabet holds the literals and the backward references' length prefixes (none used
+// here, but the alphabet is that size all the same); the distance alphabet is never used either.
+constexpr int kLiterals = 256, kLengthPrefixes = 24, kDistancePrefixes = 40;
+constexpr int kMaxCodeLength = 15, kMaxLengthCodeLength = 7;
+constexpr int kCodeLengthSymbols = 19;
+
 class Bits {
  public:
   std::vector<uint8_t> out;
@@ -111,15 +119,23 @@ std::vector<uint32_t> codes(const std::vector<int>& len) {
   return out;
 }
 
+// Each symbol's code and its length in bits.
+struct PrefixCode {
+  std::vector<int> len;
+  std::vector<uint32_t> code;
+  void put(Bits& w, uint8_t symbol) const { w.put(code[symbol], len[symbol]); }
+};
+
 // One prefix code: a simple one for one or two symbols under 256, otherwise its code lengths,
-// themselves coded with the code-length code. Fills `len` and `code` for writing the symbols.
-void writeCode(Bits& w, const std::vector<uint32_t>& counts, std::vector<int>& len, std::vector<uint32_t>& code) {
+// themselves coded with the code-length code. Gives back the code, for writing the symbols.
+PrefixCode writeCode(Bits& w, const std::vector<uint32_t>& counts) {
   std::vector<int> used;
   for (size_t i = 0; i < counts.size(); i++)
     if (counts[i]) used.push_back(int(i));
-  len.assign(counts.size(), 0);
-  code.assign(counts.size(), 0);
-  if (used.size() <= 2 && (used.empty() || used.back() < 256)) {
+  PrefixCode prefix{std::vector<int>(counts.size(), 0), std::vector<uint32_t>(counts.size(), 0)};
+  std::vector<int>& len = prefix.len;
+  std::vector<uint32_t>& code = prefix.code;
+  if (used.size() <= 2 && (used.empty() || used.back() < kLiterals)) {
     if (used.empty()) used.push_back(0);
     w.put(1, 1);  // simple
     w.put(uint32_t(used.size() - 1), 1);
@@ -132,28 +148,29 @@ void writeCode(Bits& w, const std::vector<uint32_t>& counts, std::vector<int>& l
       code[used[0]] = 0;
       code[used[1]] = 1;
     }
-    return;
+    return prefix;
   }
   w.put(0, 1);  // normal
-  len = lengths(counts, 15);
+  len = lengths(counts, kMaxCodeLength);
   code = codes(len);
   // The code-length code, every length written as itself (symbols 0 to 15).
-  std::vector<uint32_t> lc(19, 0);
+  std::vector<uint32_t> lc(kCodeLengthSymbols, 0);
   for (int l : len) lc[l]++;
-  const std::vector<int> llen = lengths(lc, 7);
+  const std::vector<int> llen = lengths(lc, kMaxLengthCodeLength);
   const std::vector<uint32_t> lcode = codes(llen);
-  static const int order[19] = {17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
-  w.put(19 - 4, 4);
-  for (int i = 0; i < 19; i++) w.put(uint32_t(llen[order[i]]), 3);
+  static const int order[kCodeLengthSymbols] = {17, 18, 0, 1, 2, 3, 4, 5, 16, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15};
+  w.put(kCodeLengthSymbols - 4, 4);
+  for (int i = 0; i < kCodeLengthSymbols; i++) w.put(uint32_t(llen[order[i]]), 3);
   w.put(0, 1);  // max_symbol: every symbol
   for (int l : len) w.put(lcode[l], llen[l]);
+  return prefix;
 }
 
 }  // namespace
 
 bool encodeWebpLossless(const uint8_t* bgra, uint32_t width, uint32_t height, size_t stride,
                         std::vector<uint8_t>& file) {
-  if (!width || !height || width > 16384 || height > 16384) return false;
+  if (!width || !height || width > kMaxSide || height > kMaxSide) return false;
   // Subtract green: red and blue are kept as their difference from green.
   const size_t n = size_t(width) * height;
   std::vector<uint8_t> g(n), r(n), b(n), a(n);
@@ -170,11 +187,12 @@ bool encodeWebpLossless(const uint8_t* bgra, uint32_t width, uint32_t height, si
       alpha |= p[3] != 255;
     }
   }
-  std::vector<uint32_t> cg(256 + 24, 0), cr(256, 0), cb(256, 0), ca(256, 0), cd(40, 0);
+  std::vector<uint32_t> cg(kLiterals + kLengthPrefixes, 0), cr(kLiterals, 0), cb(kLiterals, 0), ca(kLiterals, 0),
+      cd(kDistancePrefixes, 0);
   for (size_t i = 0; i < n; i++) cg[g[i]]++, cr[r[i]]++, cb[b[i]]++, ca[a[i]]++;
 
   Bits w;
-  w.put(0x2f, 8);
+  w.put(kSignature, 8);
   w.put(width - 1, 14);
   w.put(height - 1, 14);
   w.put(alpha ? 1 : 0, 1);
@@ -184,18 +202,13 @@ bool encodeWebpLossless(const uint8_t* bgra, uint32_t width, uint32_t height, si
   w.put(0, 1);  // no more
   w.put(0, 1);  // no color cache
   w.put(0, 1);  // one set of codes for the whole picture
-  std::vector<int> lg, lr, lb, la, ld;
-  std::vector<uint32_t> kg, kr, kb, ka, kd;
-  writeCode(w, cg, lg, kg);
-  writeCode(w, cr, lr, kr);
-  writeCode(w, cb, lb, kb);
-  writeCode(w, ca, la, ka);
-  writeCode(w, cd, ld, kd);
+  const PrefixCode green = writeCode(w, cg), red = writeCode(w, cr), blue = writeCode(w, cb), alphas = writeCode(w, ca);
+  writeCode(w, cd);  // (the distances')
   for (size_t i = 0; i < n; i++) {
-    w.put(kg[g[i]], lg[g[i]]);
-    w.put(kr[r[i]], lr[r[i]]);
-    w.put(kb[b[i]], lb[b[i]]);
-    w.put(ka[a[i]], la[a[i]]);
+    green.put(w, g[i]);
+    red.put(w, r[i]);
+    blue.put(w, b[i]);
+    alphas.put(w, a[i]);
   }
   w.flush();
 

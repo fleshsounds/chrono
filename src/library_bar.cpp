@@ -2,10 +2,11 @@
 // into the header and pours back down, a wave folds it to icons, it scrolls when it outgrows the
 // window, and it is reordered by dragging («gelatina») or with Alt and the arrows.
 #include "library.h"
+#include "library_look.h"
 
 namespace {
 
-constexpr float kTop = 94;                        // the header's bottom, where the bar starts
+constexpr float kTop = kBodyTop;                  // the header's bottom, where the bar starts
 constexpr float kWide = 240, kFolded = 68;        // the bar's inner edge at each width
 constexpr double kHideTime = 0.55, kFoldTime = 0.6;
 constexpr float kMargin = 28;                     // how far past the bar still counts as over it
@@ -71,7 +72,7 @@ float Library::barRound(double t) const {
 
 // The wave goes down from above the bar to below it: over it the bar has its new width already.
 float Library::barFront(double t) const {
-  const float from = kTop - 120, to = gfx_.heightDip() + 120;
+  const float from = kTop - kWaveReach, to = gfx_.heightDip() + kWaveReach;
   return from + (to - from) * float(barProgress(t));
 }
 
@@ -84,7 +85,7 @@ float Library::edgeFor(float front, float y) const {
 
 // The first place of the wave where the edge would cut something (folding), or no longer does.
 float Library::foldMark(const RectF& box, float room) const {
-  const float from = kTop - 120, to = gfx_.heightDip() + 120;
+  const float from = kTop - kWaveReach, to = gfx_.heightDip() + kWaveReach;
   const bool fold = barMove_ == BarMove::Fold;
   for (float f = from; f < to; f += 2) {
     const float left = std::min(edgeFor(f, box.y), edgeFor(f, box.bottom())) - box.right() - room;
@@ -102,7 +103,7 @@ float Library::barFade(double t, const RectF& box, float room, bool icon) const 
     return shade(barReach(t) - end, gfx_.heightDip() - 16 - end);
   }
   if (icon) return 1;
-  const float from = kTop - 120, to = gfx_.heightDip() + 120, front = barFront(t), mark = foldMark(box, room);
+  const float from = kTop - kWaveReach, to = gfx_.heightDip() + kWaveReach, front = barFront(t), mark = foldMark(box, room);
   return barMove_ == BarMove::Fold ? shade(mark - front, mark - from) : shade(front - mark, to - mark);
 }
 
@@ -131,12 +132,11 @@ void Library::toggleHidden() {
     focus_ = {Hot::HideBar};
   pillIn_.set(1);
   if (gCalm) {
-    barHidden_ = hide;
+    layoutInPlace([&] { barHidden_ = hide; });
     tabSize_.set(hide ? 1 : 0);
     tabShow_.set(hide ? 1 : 0);
     indicatorReady_ = false;
     layout();
-    scrollTo(std::min(scroll_, maxScroll()), false);
     return;
   }
   if (!hide)
@@ -163,9 +163,8 @@ void Library::toggleFolded() {
   save();
   flip_.go(fold ? 180 : 0, 0.35, kSpring);
   if (gCalm) {
-    barFolded_ = fold;
+    layoutInPlace([&] { barFolded_ = fold; });
     layout();
-    scrollTo(std::min(scroll_, maxScroll()), false);
     return;
   }
   if (!fold) relayBar([this] { barFolded_ = false; });
@@ -173,7 +172,7 @@ void Library::toggleFolded() {
   barMove_ = fold ? BarMove::Fold : BarMove::Unfold;
   barMoveAt_ = now();
   // When the wave leaves each place still, or makes room for it.
-  const float from = kTop - 120, to = gfx_.heightDip() + 120;
+  const float from = kTop - kWaveReach, to = gfx_.heightDip() + kWaveReach;
   const float above = fold ? kFolded : kWide;
   auto delay = [&](float front) { return kFoldTime * whenAt((front - from) / (to - from)); };
   auto still = [&](const RectF& b) {
@@ -199,10 +198,8 @@ void Library::relayBar(const std::function<void()>& change) {
   layout();
   const auto before = cardSpots();
   const RectF was = contentRect();
-  change();
+  layoutInPlace(change);
   layoutBar();
-  layoutGrid();
-  scrollTo(std::min(scroll_, maxScroll()), false);
   const RectF is = contentRect();
   glideCards(before, is.x);
   const float dx = was.x - is.x;
@@ -273,6 +270,25 @@ void Library::revealBar(const HotId& id) {
   else if (r.bottom() + 8 > bottom) barScrollTo(scroll + r.bottom() + 8 - bottom, true);
 }
 
+// The bar's row of `tab`, or nothing where it has none.
+HotId Library::rowOf(const Tab& tab) const {
+  for (auto& r : barRows_)
+    if (r.id.kind == Hot::Tab && r.tab == tab) return r.id;
+  return {};
+}
+
+// The rows have changed, and a tab's id is its row: keys that were on one stay on the tab on show.
+void Library::keepKeysOnTab() {
+  layoutBar();
+  if (focus_.kind == Hot::Tab) focus_ = rowOf(selected_);
+}
+
+// An album or a folder just added is on show: its row comes into view.
+void Library::followTab() {
+  keepKeysOnTab();
+  revealBar(rowOf(selected_));
+}
+
 // ---------------------------------------------------------------------------------------------
 // Reordering it
 
@@ -335,7 +351,7 @@ void Library::lift(float x, float y) {
   const int block = p.block ? p.at : barRows_[p.at].block;
   const std::wstring id = p.block ? barBlocks_[block].id : barId(barRows_[p.at].tab);
   c->group = p.block ? L"blocks" : barBlocks_[block].id;
-  c->key = (p.block ? L"b:" : L"t:") + id;
+  c->key = motionKey(p.block, id);
   c->ids = orderedIds(c->group);
   const auto boxes = itemBoxes(c->group);
   const auto it = std::find(c->ids.begin(), c->ids.end(), id);
@@ -367,9 +383,8 @@ void Library::dropCarried(bool cancel) {
   Carry& c = *carry_;
   const double t = now();
   const bool home = cancel || c.out || c.at == c.start;
-  const std::wstring kind = c.block ? L"b:" : L"t:";
   std::vector<float> before;
-  for (size_t i = 0; i < c.ids.size(); i++) before.push_back(c.slots[i].top + float(barMotion_[kind + c.ids[i]].shift.value(t)));
+  for (size_t i = 0; i < c.ids.size(); i++) before.push_back(c.slots[i].top + float(barMotion_[motionKey(c.block, c.ids[i])].shift.value(t)));
   const std::vector<std::wstring> ids = home ? c.ids : bar_order::moved(c.ids, c.start, c.at);
   if (!home) applyOrder(c.group, ids);
   else layoutBar();
@@ -385,7 +400,7 @@ void Library::dropCarried(bool cancel) {
   for (size_t i = 0; i < c.ids.size(); i++) {
     const int to = int(std::find(ids.begin(), ids.end(), c.ids[i]) - ids.begin());
     if (to >= int(boxes.size())) continue;
-    BarMotion& m = barMotion_[kind + c.ids[i]];
+    BarMotion& m = barMotion_[motionKey(c.block, c.ids[i])];
     m = {};
     const float dy = before[i] - boxes[to].y;
     if (int(i) != c.start && std::fabs(dy) >= 0.5f) m.shift.play(dy, 0, 0.38, kSpring);
@@ -435,46 +450,7 @@ void Library::tickBar(double t) {
     c.drawY = float(c.landY.value(t));
     if (t - c.since >= 0.6) carry_.reset();
   } else {
-    const float dx = c.x - c.fromX, dy = c.y - c.fromY;
-    c.speedX = c.speedX * 0.7 + (dx - c.movedX) / dt * 0.3;
-    c.speedY = c.speedY * 0.7 + (dy - c.movedY) / dt * 0.3;
-    c.movedX = dx;
-    c.movedY = dy;
-    // Over the bar: for a tab, over its own block.
-    RectF zone{16, kTop, barWidth(), gfx_.heightDip() - 16 - kTop};
-    if (!c.block)
-      for (auto& b : barBlocks_)
-        if (b.id == c.group) zone = {zone.x, b.r.y, zone.w, b.r.h};
-    const bool out = c.x < zone.x - kMargin || c.x > zone.right() + kMargin || c.y <= zone.y - kMargin ||
-                     c.y >= zone.bottom() + kMargin;
-    if (out != c.out) {
-      c.out = out;
-      c.awaySize.go(out ? 0.86 : 1, 0.35, kSpring);
-      c.awayShow.go(out ? 0.62 : 1, 0.2, kCssEase);
-    }
-    const int at = out ? c.start : bar_order::landing(c.slots, c.start, c.slots[c.start].top + dy + c.box.h / 2);
-    if (at != c.at) {
-      sound(Cue::Shift);
-      for (int i = 0; i < int(c.ids.size()); i++) {
-        const float was = bar_order::makeWay(i, c.start, c.at, c.step), is = bar_order::makeWay(i, c.start, at, c.step);
-        if (was == is) continue;
-        // Pushed, it gives a small squashed bump toward where it goes.
-        BarMotion& m = barMotion_[(c.block ? L"b:" : L"t:") + c.ids[i]];
-        m.shift.go(is, 0.3, kSpring);
-        m.bumpDown = is > was;
-        m.bumpAt = gCalm ? -10 : t;
-      }
-      c.at = at;
-    }
-    if (gCalm) {
-      c.drawX = dx;
-      c.drawY = dy;
-    } else {
-      bar_order::stretch(c.jelly, c.speedX, c.speedY, dt, c.block);
-      bar_order::jellyScale(c.jelly, c.scaleX, c.scaleY);
-      c.drawX = float(dx - c.jelly.sx * c.box.w / 2);
-      c.drawY = float(dy - c.jelly.sy * c.box.h / 2);
-    }
+    dragCarried(c, dt, t);
   }
   if (!carry_) {
     // The highlight is back on the tab on show, at once, now that nothing moves.
@@ -483,6 +459,51 @@ void Library::tickBar(double t) {
     if (mouseX_ >= 0) mouseMove(mouseX_, mouseY_);
   }
   dirty_ = true;
+}
+
+// One frame of a drag, `dt` ms after the one before: the copy stretches with its speed, shrinks
+// away from the bar, and the rest make way for where it would land.
+void Library::dragCarried(Carry& c, double dt, double t) {
+  const float dx = c.x - c.fromX, dy = c.y - c.fromY;
+  c.speedX = c.speedX * 0.7 + (dx - c.movedX) / dt * 0.3;
+  c.speedY = c.speedY * 0.7 + (dy - c.movedY) / dt * 0.3;
+  c.movedX = dx;
+  c.movedY = dy;
+  // Over the bar: for a tab, over its own block.
+  RectF zone{16, kTop, barWidth(), gfx_.heightDip() - 16 - kTop};
+  if (!c.block)
+    for (auto& b : barBlocks_)
+      if (b.id == c.group) zone = {zone.x, b.r.y, zone.w, b.r.h};
+  const bool out = c.x < zone.x - kMargin || c.x > zone.right() + kMargin || c.y <= zone.y - kMargin ||
+                   c.y >= zone.bottom() + kMargin;
+  if (out != c.out) {
+    c.out = out;
+    c.awaySize.go(out ? 0.86 : 1, 0.35, kSpring);
+    c.awayShow.go(out ? 0.62 : 1, 0.2, kCssEase);
+  }
+  const int at = out ? c.start : bar_order::landing(c.slots, c.start, c.slots[c.start].top + dy + c.box.h / 2);
+  if (at != c.at) {
+    sound(Cue::Shift);
+    for (int i = 0; i < int(c.ids.size()); i++) {
+      const float was = bar_order::makeWay(i, c.start, c.at, c.step), is = bar_order::makeWay(i, c.start, at, c.step);
+      if (was == is) continue;
+      // Pushed, it gives a small squashed bump toward where it goes.
+      BarMotion& m = barMotion_[motionKey(c.block, c.ids[i])];
+      m.shift.go(is, 0.3, kSpring);
+      m.bumpDown = is > was;
+      m.bumpAt = gCalm ? -10 : t;
+    }
+    c.at = at;
+  }
+  if (gCalm) {
+    c.drawX = dx;
+    c.drawY = dy;
+  } else {
+    bar_order::stretch(c.jelly, c.speedX, c.speedY, dt, c.block);
+    bar_order::jellyScale(c.jelly, c.scaleX, c.scaleY);
+    c.drawX = float(dx - c.jelly.sx * c.box.w / 2);
+    c.drawY = float(dy - c.jelly.sy * c.box.h / 2);
+  }
 }
 
 // Alt with ↑ or ↓ on a tab moves it in its block; with Mayús, its block (from any of the block's
@@ -500,7 +521,6 @@ bool Library::keyMove(bool block, int delta) {
   const Tab tab = barRows_[at].tab;
   const std::wstring own = barBlocks_[barRows_[at].block].id;
   const std::wstring group = block ? L"blocks" : own, id = block ? own : barId(barRows_[at].tab);
-  const std::wstring kind = block ? L"b:" : L"t:";
   const auto ids = orderedIds(group);
   const auto boxes = itemBoxes(group);
   const int start = int(std::find(ids.begin(), ids.end(), id) - ids.begin()), to = start + delta;
@@ -509,8 +529,9 @@ bool Library::keyMove(bool block, int delta) {
   dirty_ = true;
   if (to < 0 || to >= int(ids.size())) {
     if (gCalm) return true;
-    barMotion_[kind + id].leanAt = t;
-    barMotion_[kind + id].lean = delta * 4.f;
+    BarMotion& m = barMotion_[motionKey(block, id)];
+    m.leanAt = t;
+    m.lean = delta * 4.f;
     return true;
   }
   const auto order = bar_order::moved(ids, start, to);
@@ -522,9 +543,9 @@ bool Library::keyMove(bool block, int delta) {
   for (size_t i = 0; i < ids.size(); i++) {
     const int now = int(std::find(order.begin(), order.end(), ids[i]) - order.begin());
     const float dy = boxes[i].y - after[now].y;
-    if (std::fabs(dy) >= 0.5f) barMotion_[kind + ids[i]].shift.play(dy, 0, 0.38, kSpring);
+    if (std::fabs(dy) >= 0.5f) barMotion_[motionKey(block, ids[i])].shift.play(dy, 0, 0.38, kSpring);
   }
-  barMotion_[kind + id].wobbleAt = t;
+  barMotion_[motionKey(block, id)].wobbleAt = t;
   settleUntil_ = t + 0.6;
   return true;
 }

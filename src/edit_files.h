@@ -25,6 +25,8 @@ bool editable(const std::wstring& ext);
 bool writable(const std::wstring& ext);
 // A PNG or a WebP that moves, read from its first chunks: the editor would save its first frame alone.
 bool animated(const std::wstring& photo);
+// A TIFF of several pages (a scan, a fax), of which the editor would save the first alone.
+bool severalPages(const std::wstring& photo);
 
 std::wstring backupOf(const std::wstring& photo);  // where the photo's original is, or would be
 bool hasBackup(const std::wstring& photo);

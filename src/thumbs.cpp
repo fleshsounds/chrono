@@ -4,6 +4,7 @@
 #include "player.h"
 
 #include <shlobj.h>
+#include <shobjidl.h>
 
 #include <fstream>
 
@@ -12,22 +13,43 @@ namespace {
 // The oldest thumbnails go once the cache passes it (Chrono 1's CACHE_LIMIT was 256 MiB of PNGs,
 // some 400 photos' worth; as JPEGs of 40 to 80 KB, a GiB keeps those of well over ten thousand).
 constexpr uint64_t kCacheLimit = 1024ull << 20;
+// What a pruning leaves of the cache.
+constexpr uint64_t kCacheAfterPruning = kCacheLimit * 3 / 4;
 
-uint64_t fnv(const std::wstring& s) {
-  uint64_t h = 1469598103934665603ull;
-  for (wchar_t c : s) {
-    h ^= uint16_t(c);
-    h *= 1099511628211ull;
+// A picture kept with a longer side than this does not fit on the graphics card: it is made again.
+constexpr UINT kLongestCached = 16384;
+
+// A file's date in Windows' ticks of 100 ns.
+uint64_t ticksOf(const FILETIME& ft) { return (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime; }
+constexpr uint64_t kTicksPerHour = 36000000000ull, kTicksPerDay = 864000000000ull;
+
+std::wstring dataFolder(REFKNOWNFOLDERID known) {
+  wchar_t buf[MAX_PATH * 2];
+  std::wstring base;
+  if (GetEnvironmentVariableW(L"CHRONO2_PROFILE_DIR", buf, MAX_PATH * 2)) {
+    base = buf;
+  } else {
+    PWSTR folder = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(known, 0, nullptr, &folder))) {
+      base = std::wstring(folder) + L"\\UMA Applications\\Chrono 2";
+      CoTaskMemFree(folder);
+    }
   }
-  return h;
+  SHCreateDirectoryExW(nullptr, (base + L"\\cache").c_str(), nullptr);
+  return base;
 }
 
 }  // namespace
 
 std::wstring cachePath(const std::wstring& key, const wchar_t* type) {
   wchar_t name[40];
-  swprintf_s(name, L"%016llx.%s", (unsigned long long)fnv(key), type);
-  return dataFolder(false) + L"\\cache\\" + name;
+  swprintf_s(name, L"%016llx.%s", (unsigned long long)fnv1a(key), type);
+  return localDataFolder() + L"\\cache\\" + name;
+}
+
+// (A drawing's has a name of its own: one kept under the plain one may lack its styles and texts.)
+std::wstring thumbFile(const Entry& e) {
+  return cachePath(thumbKey(e) + (e.ext == L"svg" ? L"|dibujo" : L""), kCacheType);
 }
 
 bool readCached(const std::wstring& file, Thumb& t) {
@@ -42,16 +64,15 @@ bool readCached(const std::wstring& file, Thumb& t) {
                               nullptr, 0, WICBitmapPaletteTypeCustom)))
     return false;
   frame->GetSize(&t.width, &t.height);
-  if (!t.width || !t.height) return false;
+  if (!t.width || !t.height || std::max(t.width, t.height) > kLongestCached) return false;
   t.pixels.resize(size_t(t.width) * t.height * 4);
   if (FAILED(conv->CopyPixels(nullptr, t.width * 4, (UINT)t.pixels.size(), t.pixels.data()))) return false;
   // Its date is kept fresh for the pruning, which takes the oldest out; once a day is enough.
   FILETIME now;
   GetSystemTimeAsFileTime(&now);
   WIN32_FILE_ATTRIBUTE_DATA info{};
-  const auto ticks = [](const FILETIME& ft) { return (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime; };
   if (GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info) &&
-      ticks(info.ftLastWriteTime) + 864000000000ull < ticks(now)) {
+      ticksOf(info.ftLastWriteTime) + kTicksPerDay < ticksOf(now)) {
     HANDLE h = CreateFileW(file.c_str(), FILE_WRITE_ATTRIBUTES, FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr,
                            OPEN_EXISTING, 0, nullptr);
     if (h != INVALID_HANDLE_VALUE) {
@@ -112,7 +133,7 @@ namespace {
 
 // Takes the oldest thumbnails out once the cache is past its limit (at start, on a worker).
 void prune() {
-  const std::wstring dir = dataFolder(false) + L"\\cache";
+  const std::wstring dir = localDataFolder() + L"\\cache";
   struct Item {
     std::wstring path;
     uint64_t size;
@@ -122,18 +143,18 @@ void prune() {
   uint64_t total = 0;
   FILETIME ft;
   GetSystemTimeAsFileTime(&ft);
-  const uint64_t current = (uint64_t(ft.dwHighDateTime) << 32) | ft.dwLowDateTime;
+  const uint64_t current = ticksOf(ft);
   WIN32_FIND_DATAW fd;
   HANDLE h = FindFirstFileW((dir + L"\\*").c_str(), &fd);
   if (h == INVALID_HANDLE_VALUE) return;
   do {
     if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
     const uint64_t size = (uint64_t(fd.nFileSizeHigh) << 32) | fd.nFileSizeLow;
-    const uint64_t time = (uint64_t(fd.ftLastWriteTime.dwHighDateTime) << 32) | fd.ftLastWriteTime.dwLowDateTime;
+    const uint64_t time = ticksOf(fd.ftLastWriteTime);
     // One left half way (an hour old) is no use to anyone, and neither is a thumbnail from when
     // they were kept as PNG (a name of sixteen digits; the wallpaper's PNG stays).
     const std::wstring type = extensionOf(fd.cFileName);
-    if ((type == L"tmp" && time + 36000000000ull < current) || (type == L"png" && wcslen(fd.cFileName) == 20)) {
+    if ((type == L"tmp" && time + kTicksPerHour < current) || (type == L"png" && wcslen(fd.cFileName) == 20)) {
       DeleteFileW((dir + L"\\" + fd.cFileName).c_str());
       continue;
     }
@@ -144,29 +165,15 @@ void prune() {
   if (total <= kCacheLimit) return;
   std::sort(items.begin(), items.end(), [](const Item& a, const Item& b) { return a.time < b.time; });
   for (auto& it : items) {
-    if (total <= kCacheLimit * 3 / 4) break;
+    if (total <= kCacheAfterPruning) break;
     if (DeleteFileW(it.path.c_str())) total -= it.size;
   }
 }
 
 }  // namespace
 
-std::wstring dataFolder(bool roaming) {
-  wchar_t buf[MAX_PATH * 2];
-  std::wstring base;
-  if (GetEnvironmentVariableW(L"CHRONO2_PROFILE_DIR", buf, MAX_PATH * 2)) {
-    base = buf;
-  } else {
-    PWSTR known = nullptr;
-    if (SUCCEEDED(SHGetKnownFolderPath(roaming ? FOLDERID_RoamingAppData : FOLDERID_LocalAppData, 0,
-                                       nullptr, &known))) {
-      base = std::wstring(known) + L"\\UMA Applications\\Chrono 2";
-      CoTaskMemFree(known);
-    }
-  }
-  SHCreateDirectoryExW(nullptr, (base + L"\\cache").c_str(), nullptr);
-  return base;
-}
+std::wstring localDataFolder() { return dataFolder(FOLDERID_LocalAppData); }
+std::wstring roamingDataFolder() { return dataFolder(FOLDERID_RoamingAppData); }
 
 std::wstring thumbKey(const Entry& e) {
   return e.path + L"|" + std::to_wstring(e.size) + L"|" + std::to_wstring(e.modified);
@@ -179,7 +186,7 @@ void Thumbs::start(HWND hwnd) {
   // of its own, which cannot be told to give way), and the cards filled no sooner. With three
   // threads or more, the first takes only what is quick, so a card never waits for a photo that
   // is being read.
-  const unsigned cores = std::thread::hardware_concurrency();
+  const unsigned cores = processorCount();
   int count = int(std::clamp(cores / 3, 2u, 6u));
   wchar_t forced[8];
   if (GetEnvironmentVariableW(L"CHRONO2_THREADS", forced, 8)) count = std::max(2, _wtoi(forced));  // (a test's)
@@ -230,6 +237,7 @@ void Thumbs::rest(std::vector<Entry> files, size_t around) {
     restLeft_ = rest_.size();
     restSince_ = now();
     around_ = around;
+    failed_.clear();  // (one that gave none may be readable now)
   }
   wake_.notify_all();
 }
@@ -267,6 +275,7 @@ bool Thumbs::take(bool quickOnly, Job& job, Kind& kind) {
       if (restTaken_[i]) continue;
       restTaken_[i] = 1;
       restLeft_--;
+      if (onlineOnly(rest_[i])) continue;  // (it would be downloaded)
       job = {};
       job.file = rest_[i];
       job.key = thumbKey(job.file);
@@ -278,8 +287,10 @@ bool Thumbs::take(bool quickOnly, Job& job, Kind& kind) {
   return false;
 }
 
+namespace {
+
 // A thumbnail has no transparency: what shows through a picture is white, as on paper.
-static void onWhite(Thumb& t) {
+void onWhite(Thumb& t) {
   for (size_t i = 0; i + 3 < t.pixels.size(); i += 4) {
     const uint8_t rest = 255 - t.pixels[i + 3];
     if (!rest) continue;
@@ -287,14 +298,44 @@ static void onWhite(Thumb& t) {
   }
 }
 
-void Thumbs::post(Thumb* t) {
-  if (!PostMessageW(hwnd_, WM_APP_THUMB, 0, reinterpret_cast<LPARAM>(t))) delete t;
+// The decoded photo's pixels, as the thumbnail's.
+void takePixels(Thumb& t, Decoded& d) {
+  t.width = d.width;
+  t.height = d.height;
+  t.pixels = std::move(d.frames[0]);
+}
+
+// Windows' own thumbnail of a file: OneDrive gives it for one kept only online without downloading it.
+bool windowsThumb(const std::wstring& path, Thumb& t) {
+  ComPtr<IShellItemImageFactory> item;
+  HBITMAP bitmap = nullptr;
+  if (FAILED(SHCreateItemFromParsingName(plainPath(path).c_str(), nullptr, IID_PPV_ARGS(&item))) ||
+      FAILED(item->GetImage({LONG(2 * kThumbSide), LONG(2 * kThumbSide)}, SIIGBF_THUMBNAILONLY, &bitmap)))
+    return false;
+  BITMAP info{};
+  GetObjectW(bitmap, sizeof info, &info);
+  t.width = UINT(info.bmWidth);
+  t.height = UINT(std::abs(info.bmHeight));
+  t.pixels.resize(size_t(t.width) * t.height * 4);
+  BITMAPINFO from{};
+  from.bmiHeader = {sizeof from.bmiHeader, info.bmWidth, -LONG(t.height), 1, 32, BI_RGB};
+  HDC dc = GetDC(nullptr);
+  const bool ok = !t.pixels.empty() && GetDIBits(dc, bitmap, 0, t.height, t.pixels.data(), &from, DIB_RGB_COLORS);
+  ReleaseDC(nullptr, dc);
+  DeleteObject(bitmap);
+  if (!ok) return false;
+  // (A picture with no transparency may come with its alpha empty.)
+  bool alpha = false;
+  for (size_t i = 3; i < t.pixels.size() && !alpha; i += 4) alpha = t.pixels[i] != 0;
+  for (size_t i = 3; i < t.pixels.size() && !alpha; i += 4) t.pixels[i] = 255;
+  onWhite(t);
+  return true;
 }
 
 // A file's own thumbnail, read whole (a photo) or from its frame a tenth of the way in (a video),
 // and kept on disk.
-static bool make(const Entry& entry, const std::wstring& key, const std::atomic<bool>& quit, Thumb& t) {
-  const std::wstring file = cachePath(key, kCacheType);
+bool makeAndKeep(const Entry& entry, const std::wstring& key, const std::atomic<bool>& quit, Thumb& t) {
+  const std::wstring file = thumbFile(entry);
   if (isVideo(entry.ext)) {
     if (!videoThumb(entry.path, kThumbSide, quit, t.width, t.height, t.pixels, t.duration)) return false;
     // A video's duration is kept beside its thumbnail.
@@ -302,13 +343,17 @@ static bool make(const Entry& entry, const std::wstring& key, const std::atomic<
   } else {
     std::unique_ptr<Decoded> d(decodeThumb(entry.path, kThumbSide));
     if (!d->ok) return false;
-    t.width = d->width;
-    t.height = d->height;
-    t.pixels = std::move(d->frames[0]);
+    takePixels(t, *d);
     onWhite(t);
   }
   writeCached(file, t);
   return true;
+}
+
+}  // namespace
+
+void Thumbs::post(Thumb* t) {
+  if (!PostMessageW(hwnd_, WM_APP_THUMB, 0, reinterpret_cast<LPARAM>(t))) delete t;
 }
 
 void Thumbs::run(bool quickOnly) {
@@ -322,62 +367,126 @@ void Thumbs::run(bool quickOnly) {
       while (!quit_ && !take(quickOnly, job, kind)) wake_.wait(lock);
       if (quit_) break;
     }
-    const std::wstring file = cachePath(job.key, kCacheType);
-    if (kind == Kind::Rest) {
-      // Made and kept, unless it is there from before: the window is told nothing.
-      Thumb t;
-      const bool ok = GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES || make(job.file, job.key, quit_, t);
-      {
-        std::lock_guard lock(mutex_);
-        making_.erase(job.key);
-        if (!ok && !quit_) failed_.insert(job.key);
-        if (!restLeft_ && restSince_ > 0) {
-          logLine("thumbs: the rest of the tab (%zu files) took %.1f s", rest_.size(), now() - restSince_);
-          restSince_ = 0;
-        }
-      }
-      wake_.notify_all();  // (a card may wait for this very one)
-      continue;
-    }
-    auto t = std::make_unique<Thumb>();
-    t->ticket = job.ticket;
-    t->key = job.key;
-    const bool video = isVideo(job.file.ext);
-    bool done = true;
-    if (kind == Kind::Quick) {
-      // What takes a moment: the thumbnail kept from before or, for now, the small picture inside
-      // the photo. The photo itself waits its turn among the slow ones.
-      if (video) std::ifstream(cachePath(job.key, L"txt")) >> t->duration;
-      if (readCached(file, *t)) {
-        t->ok = true;
-      } else {
-        done = false;
-        std::unique_ptr<Decoded> d(video ? nullptr : decodeRough(job.file.path));
-        if (d && d->ok) {
-          t->width = d->width;
-          t->height = d->height;
-          t->pixels = std::move(d->frames[0]);
-          onWhite(*t);
-          t->ok = t->rough = true;
-        }
-      }
-    } else {
-      // (Made meanwhile for the rest of the tab, it is on disk.)
-      if (video) std::ifstream(cachePath(job.key, L"txt")) >> t->duration;
-      t->ok = readCached(file, *t) || make(job.file, job.key, quit_, *t);
-    }
-    {
-      std::lock_guard lock(mutex_);
-      busy_.erase(job.ticket);
-      if (kind == Kind::Slow) making_.erase(job.key);
-      (done ? finished_ : roughed_).insert(job.ticket);
-    }
-    wake_.notify_all();
-    if (done || t->ok) post(t.release());
+    if (kind == Kind::Rest) makeRest(job);
+    else pass(job, kind);
   }
   releaseWic();
   CoUninitialize();
 }
+
+// A file of the rest of the tab: made and kept, unless it is there from before. The window is told
+// nothing.
+void Thumbs::makeRest(const Job& job) {
+  const auto there = [](const std::wstring& file) { return GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES; };
+  Thumb t;
+  const bool ok = (there(thumbFile(job.file)) && (!isVideo(job.file.ext) || there(cachePath(job.key, L"txt")))) ||
+                  makeAndKeep(job.file, job.key, quit_, t);
+  {
+    std::lock_guard lock(mutex_);
+    making_.erase(job.key);
+    if (!ok && !quit_) failed_.insert(job.key);
+    if (!restLeft_ && restSince_ > 0) {
+      logLine("thumbs: the rest of the tab (%zu files) took %.1f s", rest_.size(), now() - restSince_);
+      restSince_ = 0;
+    }
+  }
+  wake_.notify_all();  // (a card may wait for this very one)
+}
+
+// A card's quick or slow pass, sent to the window.
+void Thumbs::pass(const Job& job, Kind kind) {
+  const std::wstring file = thumbFile(job.file);
+  auto t = std::make_unique<Thumb>();
+  t->ticket = job.ticket;
+  t->key = job.key;
+  const bool video = isVideo(job.file.ext), online = onlineOnly(job.file);
+  // (A video's thumbnail whose duration the pruning took is made again, and shows meanwhile.)
+  const bool timed = !video || bool(std::ifstream(cachePath(job.key, L"txt")) >> t->duration) || online;
+  bool done = true;
+  if (kind == Kind::Quick) {
+    // What takes a moment: the thumbnail kept from before or, for now, the small picture inside
+    // the photo. The photo itself waits its turn among the slow ones.
+    t->ok = readCached(file, *t);
+    done = t->ok && timed;
+    if (!t->ok && !video && !online) {
+      std::unique_ptr<Decoded> d(decodeRough(job.file.path));
+      if (d->ok) {
+        takePixels(*t, *d);
+        onWhite(*t);
+        t->ok = true;
+      }
+    }
+    t->rough = t->ok && !done;
+  } else {
+    // (Made meanwhile for the rest of the tab, it is on disk. One kept only online is downloaded
+    // when Windows has no thumbnail of it, being on screen, but not a video.)
+    t->ok = (timed && readCached(file, *t)) || (online && windowsThumb(job.file.path, *t)) ||
+            (!(online && video) && makeAndKeep(job.file, job.key, quit_, *t));
+  }
+  {
+    std::lock_guard lock(mutex_);
+    busy_.erase(job.ticket);
+    if (kind == Kind::Slow) making_.erase(job.key);
+    (done ? finished_ : roughed_).insert(job.ticket);
+  }
+  wake_.notify_all();
+  if (done || t->ok) post(t.release());
+}
+
+namespace {
+
+struct BenchTotals {
+  double make = 0, keep = 0, read = 0, video = 0;
+  int photos = 0, videos = 0;
+};
+
+void benchVideo(FILE* f, const Entry& e, BenchTotals& totals) {
+  std::atomic<bool> quit{false};
+  Thumb t;
+  const double v0 = now();
+  const bool ok = videoThumb(e.path, kThumbSide, quit, t.width, t.height, t.pixels, t.duration);
+  const double took = now() - v0;
+  fprintf(f, "%-28ls %4ux%-4u  video %7.1f ms%s\n", e.name.c_str(), t.width, t.height, took * 1000,
+          ok ? "" : " (fallo)");
+  totals.video += took, totals.videos++;
+}
+
+// `file`: where its thumbnail is kept and read back meanwhile.
+void benchPhoto(FILE* f, const Entry& e, const std::wstring& file, BenchTotals& totals) {
+  const double r0 = now();
+  std::unique_ptr<Decoded> rough(decodeRough(e.path));
+  const double t0 = now();
+  std::unique_ptr<Decoded> d(decodeThumb(e.path, kThumbSide));
+  const double t1 = now();
+  if (!d->ok) {
+    fprintf(f, "%-28ls no se pudo leer\n", e.name.c_str());
+    return;
+  }
+  Thumb t;
+  takePixels(t, *d);
+  const double t2 = now();
+  writeCached(file, t);
+  const double t3 = now();
+  Thumb back;
+  bool read = readCached(file, back);  // (the first time, the antivirus looks at the new file)
+  double t4 = now();
+  for (int again = 0; again < 3; again++) {
+    const double from = now();
+    Thumb once;
+    read = readCached(file, once) && read;
+    t4 = std::min(t4, t3 + now() - from);
+  }
+  WIN32_FILE_ATTRIBUTE_DATA info{};
+  GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info);
+  fprintf(f, "%-28ls %4ux%-4u  hacer %7.1f ms  guardar %6.1f ms  leer %6.1f ms%s  %lu KB  incrustada %.1f ms (%ux%u)\n",
+          e.name.c_str(), t.width, t.height, (t1 - t0) * 1000, (t3 - t2) * 1000, (t4 - t3) * 1000,
+          read ? "" : " (fallo)", info.nFileSizeLow / 1024, (t0 - r0) * 1000, rough->ok ? rough->width : 0,
+          rough->ok ? rough->height : 0);
+  DeleteFileW(file.c_str());
+  totals.make += t1 - t0, totals.keep += t3 - t2, totals.read += t4 - t3, totals.photos++;
+}
+
+}  // namespace
 
 int benchThumbs(const std::wstring& folder, const std::wstring& report) {
   bool ok = false;
@@ -387,60 +496,16 @@ int benchThumbs(const std::wstring& folder, const std::wstring& report) {
   if (!ok || !f) return 1;
   wchar_t temp[MAX_PATH];
   GetTempPathW(MAX_PATH, temp);
-  double makeAll = 0, keepAll = 0, readAll = 0;
-  int n = 0;
-  double videoAll = 0;
-  int videos = 0;
-  std::atomic<bool> quit{false};
+  const std::wstring file = std::wstring(temp) + L"chrono2-bench." + kCacheType;
+  BenchTotals totals;
   for (auto& e : files) {
-    if (isVideo(e.ext)) {
-      Thumb t;
-      const double v0 = now();
-      const bool ok = videoThumb(e.path, kThumbSide, quit, t.width, t.height, t.pixels, t.duration);
-      const double took = now() - v0;
-      fprintf(f, "%-28ls %4ux%-4u  video %7.1f ms%s\n", e.path.substr(e.path.find_last_of(L'\\') + 1).c_str(), t.width, t.height,
-              took * 1000, ok ? "" : " (fallo)");
-      videoAll += took, videos++;
-      continue;
-    }
-    if (!isImage(e.ext)) continue;
-    const double r0 = now();
-    std::unique_ptr<Decoded> rough(decodeRough(e.path));
-    const double t0 = now();
-    std::unique_ptr<Decoded> d(decodeThumb(e.path, kThumbSide));
-    const double t1 = now();
-    if (!d->ok) {
-      fprintf(f, "%-28ls no se pudo leer\n", e.path.substr(e.path.find_last_of(L'\\') + 1).c_str());
-      continue;
-    }
-    Thumb t;
-    t.width = d->width;
-    t.height = d->height;
-    t.pixels = std::move(d->frames[0]);
-    const std::wstring file = std::wstring(temp) + L"chrono2-bench." + kCacheType;
-    const double t2 = now();
-    writeCached(file, t);
-    const double t3 = now();
-    Thumb back;
-    bool read = readCached(file, back);  // (the first time, the antivirus looks at the new file)
-    double t4 = now();
-    for (int again = 0; again < 3; again++) {
-      const double from = now();
-      Thumb once;
-      read = readCached(file, once) && read;
-      t4 = std::min(t4, t3 + now() - from);
-    }
-    WIN32_FILE_ATTRIBUTE_DATA info{};
-    GetFileAttributesExW(file.c_str(), GetFileExInfoStandard, &info);
-    fprintf(f, "%-28ls %4ux%-4u  hacer %7.1f ms  guardar %6.1f ms  leer %6.1f ms%s  %lu KB  incrustada %.1f ms (%ux%u)\n",
-            e.path.substr(e.path.find_last_of(L'\\') + 1).c_str(), t.width, t.height, (t1 - t0) * 1000, (t3 - t2) * 1000,
-            (t4 - t3) * 1000, read ? "" : " (fallo)", info.nFileSizeLow / 1024, (t0 - r0) * 1000, rough->ok ? rough->width : 0,
-            rough->ok ? rough->height : 0);
-    DeleteFileW(file.c_str());
-    makeAll += t1 - t0, keepAll += t3 - t2, readAll += t4 - t3, n++;
+    if (isVideo(e.ext)) benchVideo(f, e, totals);
+    else if (isImage(e.ext)) benchPhoto(f, e, file, totals);
   }
-  if (n) fprintf(f, "\n%d fotos: hacer %.1f ms, guardar %.1f ms, leer %.1f ms de media\n", n, makeAll / n * 1000, keepAll / n * 1000, readAll / n * 1000);
-  if (videos) fprintf(f, "\n%d videos: %.1f ms de media\n", videos, videoAll / videos * 1000);
+  if (const int n = totals.photos)
+    fprintf(f, "\n%d fotos: hacer %.1f ms, guardar %.1f ms, leer %.1f ms de media\n", n, totals.make / n * 1000,
+            totals.keep / n * 1000, totals.read / n * 1000);
+  if (totals.videos) fprintf(f, "\n%d videos: %.1f ms de media\n", totals.videos, totals.video / totals.videos * 1000);
   fclose(f);
   return 0;
 }

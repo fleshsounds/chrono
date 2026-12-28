@@ -8,7 +8,6 @@
 #include <cmath>
 
 #include "actions.h"
-#include "cursors.h"
 #include "viewer_look.h"
 
 namespace {
@@ -102,8 +101,9 @@ void Viewer::syncCompare() {
       }
     }
   }
-  const Photo* other = versus_.on ? versus_.photo.get() : nullptr;
-  syncGiant(sharpB_, other);
+  const std::shared_ptr<Photo> other = versus_.on ? versus_.photo : nullptr;
+  syncGiant(sharpB_, other.get());
+  syncReel(stripB_, other, versus_.start);
 }
 
 bool Viewer::comparing() const {
@@ -113,12 +113,17 @@ bool Viewer::comparing() const {
 
 // The line stays where it was put across the stage, but never leaves the photo.
 float Viewer::compareLine() const {
-  const RectF box = photoBox(), st = stage();
-  const float lo = std::max(st.x, box.x), hi = std::min(st.right(), box.right());
-  float x = st.x + st.w * versus_.split;
-  if (lo < hi) x = std::clamp(x, lo, hi);
+  const RectF st = stage();
+  const float x = onComparedPhoto(st.x + st.w * versus_.split);
   const float s = gfx_.scale();
   return std::round(x * s) / s;
+}
+
+// `x`, kept over the part of the stage the photo covers.
+float Viewer::onComparedPhoto(float x) const {
+  const RectF box = photoBox(), st = stage();
+  const float lo = std::max(st.x, box.x), hi = std::min(st.right(), box.right());
+  return lo < hi ? std::clamp(x, lo, hi) : x;
 }
 
 bool Viewer::compareSpan(float& top, float& bottom) const {
@@ -162,10 +167,8 @@ bool Viewer::compareMove(float x, float, bool leftDown) {
     compareUp();
     return true;
   }
-  const RectF box = photoBox(), st = stage();
-  const float lo = std::max(st.x, box.x), hi = std::min(st.right(), box.right());
-  float at = x - versus_.grab;
-  if (lo < hi) at = std::clamp(at, lo, hi);
+  const RectF st = stage();
+  const float at = onComparedPhoto(x - versus_.grab);
   if (st.w > 0) versus_.split = std::clamp((at - st.x) / st.w, 0.f, 1.f);
   dirty_ = true;
   return true;
@@ -221,18 +224,7 @@ void Viewer::drawOther(const RectF& box, const D2D1::Matrix3x2F& E, float opacit
     dc->DrawSvgDocument(b.svg.Get());
     if (opacity < 1) dc->PopLayer();
   } else if (!b.frames.empty()) {
-    int frame = 0;
-    if (b.frames.size() > 1 && b.totalDelay > 0) {
-      double into = std::fmod((t - versus_.start) * 1000, double(b.totalDelay)), acc = 0;
-      for (size_t i = 0; i < b.delays.size(); i++) {
-        acc += b.delays[i];
-        if (into < acc) {
-          frame = int(i);
-          break;
-        }
-      }
-    }
-    auto& levels = b.frames[frame];
+    auto& levels = b.frames[b.frameAt((t - versus_.start) * 1000)];
     const float device = k * gfx_.scale();  // screen pixels per stored pixel
     const float shown = b.giant ? device * b.pw / float(b.ow) : device;
     size_t level = 0;
@@ -242,7 +234,7 @@ void Viewer::drawOther(const RectF& box, const D2D1::Matrix3x2F& E, float opacit
       dc->SetTransform(world);
       dc->DrawBitmap(bmp, D2D1::RectF(0, 0, sw, sh), opacity,
                      exact ? D2D1_INTERPOLATION_MODE_NEAREST_NEIGHBOR
-                     : late_ < 3 ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
+                     : late_ < kLateFrames ? D2D1_INTERPOLATION_MODE_HIGH_QUALITY_CUBIC
                                  : D2D1_INTERPOLATION_MODE_LINEAR);
       if (b.giant && sharpB_.giant && sharpB_.giant->levels())
         drawPieces(sharpB_, b, device, world, sw / b.pw, opacity, !closing_, line, W);

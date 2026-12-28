@@ -33,6 +33,10 @@ static const float3 kLuma = float3(0.2126, 0.7152, 0.0722);
 
 float2 fullPixel(float2 px) { return offset + px / scale; }
 
+// Between passes a color goes premultiplied by its alpha, so mixing it with one that does not show (the
+// black or the white kept under a transparent part) leaves it as it is. This gives the color back.
+float3 straight(float4 px) { return px.rgb / max(px.a, 1e-5); }
+
 float4 vertex(uint id : SV_VertexID) : SV_Position {
   return float4(id == 1 ? 3 : -1, id == 2 ? -3 : 1, 0, 1);  // one triangle over the whole target
 }
@@ -45,6 +49,12 @@ float curve(float x, float k) {
   return x < 0.5 ? 0.5 * pow(abs(2.0 * x), k) : 1.0 - 0.5 * pow(abs(2.0 - 2.0 * x), k);
 }
 
+// The photo's own pixels premultiplied, one to one, for a photo with transparency.
+float4 premultiplied(float4 pos : SV_Position) : SV_Target {
+  const float4 px = image.Load(int3(pos.xy, 0));
+  return float4(px.rgb * px.a, px.a);
+}
+
 // The photo turned, straightened and cropped, then Luz y color.
 float4 base(float4 pos : SV_Position) : SV_Target {
   // Past the photo's edge (the tiles' margins) the edge pixel repeats, as a texture does.
@@ -52,7 +62,7 @@ float4 base(float4 pos : SV_Position) : SV_Target {
   const float4 px = image.Sample(smooth, float2(dot(mapX.xyz, float3(at, 1.0)), dot(mapY.xyz, float3(at, 1.0))));
   // Brillo is exposure, 1.2 stops at 100; Temperatura shifts the white balance, keeping the
   // luminance.
-  float3 lin = toLinear(px.rgb) * exp2(brightness * 1.2);
+  float3 lin = toLinear(straight(px)) * exp2(brightness * 1.2);
   const float y0 = dot(lin, kLuma);
   lin *= float3(1.0 + 0.25 * temperature, 1.0, 1.0 - 0.25 * temperature);
   lin *= y0 / max(dot(lin, kLuma), 1e-6);
@@ -66,7 +76,7 @@ float4 base(float4 pos : SV_Position) : SV_Target {
   const float k = exp2(contrast * 1.3);
   c = float3(curve(c.r, k), curve(c.g, k), curve(c.b, k));
   c = clamp(lerp(dot(c, kLuma).xxx, c, 1.0 + saturation), 0.0, 1.0);
-  return float4(c, px.a);
+  return float4(c * px.a, px.a);
 }
 
 // Copies a texture to a target of another size (the blur works on a smaller copy).
@@ -101,23 +111,21 @@ float hash(float2 p) {
 float4 finish(float4 pos : SV_Position) : SV_Target {
   const float2 uv = pos.xy / size;
   const float4 px = image.SampleLevel(smooth, uv, 0);
-  float3 c = px.rgb;
+  float3 c = straight(px);
   const float2 at = fullPixel(pos.xy);
   // From the middle (0) to a corner (1).
   const float edge = length(at / full - 0.5) * 1.41421356;
   if (sharpen > 0.0) {
     const int r = int(min(ceil(2.0 * sharpSigma), 4.0));
-    float3 sum = 0;
-    float total = 0;
+    float4 sum = 0;
     for (int dy = -r; dy <= r; dy++)
       for (int dx = -r; dx <= r; dx++) {
         const float w = exp(-float(dx * dx + dy * dy) / (2.0 * sharpSigma * sharpSigma));
-        sum += w * image.SampleLevel(smooth, uv + float2(dx, dy) / size, 0).rgb;
-        total += w;
+        sum += w * image.SampleLevel(smooth, uv + float2(dx, dy) / size, 0);
       }
-    c = clamp(c + (c - sum / total) * sharpen * 1.5, 0.0, 1.0);
+    c = clamp(c + (c - straight(sum)) * sharpen * 1.5, 0.0, 1.0);
   }
-  const float3 blurred = blurredImage.SampleLevel(smooth, uv, 0).rgb;
+  const float3 blurred = straight(blurredImage.SampleLevel(smooth, uv, 0));
   // Suave: sharp in the middle, softer toward the edges, as Picasa's.
   c = lerp(c, blurred, soft * smoothstep(0.15, 0.9, edge));
   // Resplandor: the blurred light added over the photo, as a screen blend.

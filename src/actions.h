@@ -20,14 +20,26 @@ namespace actions {
 // The hidden test modes set it: nothing reaches Windows (no dialog, printer, clipboard or
 // wallpaper), and each action answers as if it had worked.
 extern bool gDry;
+// A window's class: a test's has one of its own, so a Chrono started meanwhile never hands its photo to
+// a hidden window.
+inline std::wstring windowClass(const wchar_t* name) { return gDry ? std::wstring(name) + L".Test" : name; }
 // The mouse held while something is dragged, and the pointer's shape. In the hidden tests the
 // user's own mouse is left alone: the hold is only remembered.
 void holdMouse(HWND hwnd);
 bool holdsMouse(HWND hwnd);
 void freeMouse(HWND hwnd);
 void pointer(HCURSOR cursor);
+// The pixels per inch of the window's screen, or of the main one with none. A hidden test may ask for
+// another scale: CHRONO2_SCALE=150.
+UINT dpiOf(HWND hwnd);
 // Whether a hidden test's window has the user's keyboard or mouse, which it never should.
 bool intrudes(HWND hwnd);
+
+// The jobs that go on by themselves on a worker, from the moment they are asked for: Chrono waits for
+// them before it ends, once its windows are gone (two minutes at most).
+void jobBegins();
+void jobEnds();
+void waitForJobs();
 
 bool decodable(const std::wstring& ext);  // Chrono can re-encode and resize it
 bool wallpaperable(const std::wstring& ext);
@@ -51,7 +63,8 @@ struct WallPart {
 void setWallpaperPart(HWND reply, const std::wstring& path, WallPart part, bool whole);
 // Asks where with Windows' dialog (on `owner`), then writes on a worker: a copy of the photo, or
 // one `width` pixels wide (0: its own size). False when the dialog was cancelled.
-bool saveAs(HWND owner, const std::wstring& path, UINT width);
+// (`path` is a copy: the window may go on to another photo while the dialog is up.)
+bool saveAs(HWND owner, std::wstring path, UINT width);
 
 // Where to write a copy of an edited photo ("Guardar copia"): false when the dialog was closed, or with
 // `error` when it never came.
@@ -79,6 +92,9 @@ std::wstring copyPath(HWND owner, const std::wstring& path);
 std::wstring print(const std::wstring& path);
 std::wstring openWith(const std::wstring& path);
 std::wstring defaultApps();  // Windows' page to open photos and videos always with Chrono
+// What the installer wrote in Windows' menus and lists ("Open with Chrono", "Chrono image"), in the
+// language of Ajustes. On a thread of its own, and only where it says something else.
+void nameInWindows();
 // What "Guardar como" writes once the place is chosen (also the test mode's --export): an error,
 // or an empty string.
 std::wstring exportTo(const std::wstring& path, const std::wstring& dest, UINT width);

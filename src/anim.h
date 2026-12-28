@@ -99,12 +99,12 @@ struct Tween {
     ease = &curve;
   }
   // An animation from a fixed start value (CSS keyframes `from { ... }`), always replayed.
-  void play(double start_value, double target, double duration, const Bezier& curve, double delay = 0) {
+  void play(double startValue, double target, double duration, const Bezier& curve, double delay = 0) {
     if (gCalm || duration <= 0) {
       set(target);
       return;
     }
-    from = start_value;
+    from = startValue;
     to = target;
     start = now() + delay;
     dur = duration;

@@ -17,6 +17,11 @@ constexpr float kJpegQuality = 0.95f;
 // How far a photo's date may be from its record's and still be the same photo, in nanoseconds: FAT
 // keeps dates to two seconds, so a folder copied to a memory card keeps its originals.
 constexpr uint64_t kDateSlack = 2000000000;
+constexpr int64_t kMaxReadSize = 1ll << 30;  // a photo read whole for its EXIF
+// An antivirus or Windows' thumbnailer may hold a file for a moment: moving it into place is tried
+// again for half a second.
+constexpr int kPutRetries = 10;
+constexpr DWORD kPutRetryMs = 50;
 
 bool jpegExt(const std::wstring& e) { return e == L"jpg" || e == L"jpeg" || e == L"jfif"; }
 
@@ -28,7 +33,7 @@ DWORD exists(const std::wstring& path, bool& there) {
   there = !error;
   return missing(error) ? 0 : error;
 }
-DWORD remove(const std::wstring& path) { return result(DeleteFileW(longPath(path).c_str())); }
+DWORD removeFile(const std::wstring& path) { return result(DeleteFileW(longPath(path).c_str())); }
 
 DWORD readFile(const std::wstring& path, Bytes& out) {
   HANDLE h = CreateFileW(longPath(path).c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
@@ -36,7 +41,7 @@ DWORD readFile(const std::wstring& path, Bytes& out) {
   if (h == INVALID_HANDLE_VALUE) return GetLastError();
   LARGE_INTEGER size{};
   DWORD error = result(GetFileSizeEx(h, &size)), got = 0;
-  if (!error && size.QuadPart > (1ll << 30)) error = ERROR_FILE_TOO_LARGE;
+  if (!error && size.QuadPart > kMaxReadSize) error = ERROR_FILE_TOO_LARGE;
   if (!error) {
     out.resize(size_t(size.QuadPart));
     if (!out.empty()) error = result(ReadFile(h, out.data(), DWORD(out.size()), &got, nullptr));
@@ -59,14 +64,13 @@ DWORD writeFile(const std::wstring& path, const void* data, size_t size) {
   return error;
 }
 
-// Moves the finished file over `dest`. An antivirus or Windows' thumbnailer may hold the file for a
-// moment.
+// Moves the finished file over `dest`.
 DWORD put(const std::wstring& temp, const std::wstring& dest) {
   for (int tries = 0;; tries++) {
     const DWORD error =
         result(MoveFileExW(longPath(temp).c_str(), longPath(dest).c_str(), MOVEFILE_REPLACE_EXISTING));
-    if (tries >= 10 || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) return error;
-    Sleep(50);
+    if (tries >= kPutRetries || (error != ERROR_ACCESS_DENIED && error != ERROR_SHARING_VIOLATION)) return error;
+    Sleep(kPutRetryMs);
   }
 }
 
@@ -77,7 +81,7 @@ std::wstring tempFor(const std::wstring& dest) {
 }
 
 // Copies `from` over `to`: a flushed temporary file put in its place.
-DWORD copy(const std::wstring& from, const std::wstring& to) {
+DWORD copyOver(const std::wstring& from, const std::wstring& to) {
   const std::wstring temp = tempFor(to);
   DWORD error = result(CopyFileW(longPath(from).c_str(), longPath(temp).c_str(), FALSE));
   if (error) return error;  // (Windows removes what it had copied)
@@ -90,7 +94,7 @@ DWORD copy(const std::wstring& from, const std::wstring& to) {
   if (!error) error = put(temp, to);
   if (error) {
     SetFileAttributesW(longPath(temp).c_str(), FILE_ATTRIBUTE_NORMAL);  // (a read-only photo's copy is read-only)
-    remove(temp);
+    removeFile(temp);
   }
   return error;
 }
@@ -146,14 +150,14 @@ DWORD setAside(const std::wstring& backup) {
     if (!file && !record) break;
   }
   if (const DWORD error = writeFile(recordOf(aside), "apartada", 8)) {
-    remove(recordOf(aside));
+    removeFile(recordOf(aside));
     return error;
   }
   if (const DWORD error = result(MoveFileExW(longPath(backup).c_str(), longPath(aside).c_str(), 0))) {
-    remove(recordOf(aside));
+    removeFile(recordOf(aside));
     return error;
   }
-  remove(recordOf(backup));
+  removeFile(recordOf(backup));
   return 0;
 }
 
@@ -163,6 +167,15 @@ bool keptByChrono(const std::wstring& photo) {
 }
 
 // --- The EXIF ------------------------------------------------------------------------------------
+
+// JPEG markers.
+constexpr uint8_t kMarkerApp0 = 0xe0, kMarkerApp1 = 0xe1, kMarkerScan = 0xda, kMarkerEnd = 0xd9;
+// TIFF's tags and types, as an EXIF uses them.
+constexpr size_t kTagOrientation = 0x0112;
+constexpr size_t kTagJpegStart = 0x0201, kTagJpegLength = 0x0202;    // a preview as a JPEG
+constexpr size_t kTagStripStarts = 0x0111, kTagStripLengths = 0x0117;  // a preview as strips of pixels
+constexpr size_t kTypeShort = 3, kTypeLong = 4;
+constexpr size_t kIfdEntry = 12;  // the bytes of an entry of a directory (IFD)
 
 // The photo's raw EXIF (a TIFF structure), from a JPEG, a PNG or a WebP.
 Bytes rawExif(const std::wstring& photo) {
@@ -187,9 +200,9 @@ Bytes rawExif(const std::wstring& photo) {
         at++;
         continue;
       }
-      if (marker == 0xda || marker == 0xd9) break;  // the picture itself
+      if (marker == kMarkerScan || marker == kMarkerEnd) break;  // the picture itself
       const size_t size = be(at + 2, 2);
-      if (marker == 0xe1 && size >= 8 && is(at + 4, "Exif\0\0", 6)) return part(at + 4, size - 2);
+      if (marker == kMarkerApp1 && size >= 8 && is(at + 4, "Exif\0\0", 6)) return part(at + 4, size - 2);
       at += 2 + size;
     }
   } else if (is(0, "\x89PNG\r\n\x1a\n", 8)) {
@@ -226,18 +239,18 @@ void tidyExif(Bytes& exif) {
   if (!fits(first, 2)) return;
   const size_t tags = read(first, 2);
   for (size_t i = 0; i < tags; i++) {
-    const size_t entry = first + 2 + i * 12;
-    if (!fits(entry, 12)) break;
-    if (read(entry, 2) != 0x0112 || read(entry + 2, 2) != 3) continue;
+    const size_t entry = first + 2 + i * kIfdEntry;
+    if (!fits(entry, kIfdEntry)) break;
+    if (read(entry, 2) != kTagOrientation || read(entry + 2, 2) != kTypeShort) continue;
     exif[entry + 8] = big ? 0 : 1;
     exif[entry + 9] = big ? 1 : 0;
   }
-  const size_t link = first + 2 + tags * 12;
+  const size_t link = first + 2 + tags * kIfdEntry;
   if (!fits(link, 4)) return;
   const size_t second = read(link, 4);
   // A tag's numbers (SHORT or LONG), in the entry itself when they fit in its four bytes.
   auto values = [&](size_t entry, std::vector<size_t>& out) {
-    const size_t type = read(entry + 2, 2), size = type == 3 ? 2 : type == 4 ? 4 : 0, count = read(entry + 4, 4);
+    const size_t type = read(entry + 2, 2), size = type == kTypeShort ? 2 : type == kTypeLong ? 4 : 0, count = read(entry + 4, 4);
     if (!size) return;
     const size_t at = count * size <= 4 ? entry + 8 : read(entry + 8, 4);
     for (size_t i = 0; i < count && fits(at + i * size, size); i++) out.push_back(read(at + i * size, size));
@@ -245,11 +258,11 @@ void tidyExif(Bytes& exif) {
   // The preview is a JPEG (its place and its length) or strips of pixels (theirs).
   std::vector<size_t> starts, lengths;
   for (size_t i = 0, count = second && fits(second, 2) ? read(second, 2) : 0; i < count; i++) {
-    const size_t entry = second + 2 + i * 12;
-    if (!fits(entry, 12)) break;
+    const size_t entry = second + 2 + i * kIfdEntry;
+    if (!fits(entry, kIfdEntry)) break;
     const size_t tag = read(entry, 2);
-    if (tag == 0x0201 || tag == 0x0111) values(entry, starts);
-    if (tag == 0x0202 || tag == 0x0117) values(entry, lengths);
+    if (tag == kTagJpegStart || tag == kTagStripStarts) values(entry, starts);
+    if (tag == kTagJpegLength || tag == kTagStripLengths) values(entry, lengths);
   }
   for (size_t i = 0; i < std::min(starts.size(), lengths.size()); i++) {
     if (starts[i] >= exif.size()) continue;
@@ -260,18 +273,14 @@ void tidyExif(Bytes& exif) {
 
 // --- Writing the picture -------------------------------------------------------------------------
 
-uint32_t crc32(const uint8_t* data, size_t size) {
-  uint32_t crc = ~0u;
-  for (size_t i = 0; i < size; i++) {
-    crc ^= data[i];
-    for (int k = 0; k < 8; k++) crc = crc >> 1 ^ (crc & 1 ? 0xedb88320u : 0);
-  }
-  return ~crc;
+void appendBigEndian(Bytes& out, size_t v, int bytes) {
+  for (int i = 0; i < bytes; i++) out.push_back(uint8_t(v >> 8 * (bytes - 1 - i)));
+}
+void appendLittleEndian(Bytes& out, size_t v, int bytes) {
+  for (int i = 0; i < bytes; i++) out.push_back(uint8_t(v >> 8 * i));
 }
 
-void number(Bytes& out, size_t v, int bytes, bool big) {
-  for (int i = 0; i < bytes; i++) out.push_back(uint8_t(v >> 8 * (big ? bytes - 1 - i : i)));
-}
+constexpr size_t kPngIhdrEnd = 8 + 25;  // PNG's signature and its first chunk, IHDR
 
 // Puts an EXIF into a file just encoded.
 void addExif(Bytes& file, const Bytes& exif, const std::wstring& ext, const Upright& px, bool opaque) {
@@ -279,46 +288,52 @@ void addExif(Bytes& file, const Bytes& exif, const std::wstring& ext, const Upri
   Bytes part;
   if (jpegExt(ext)) {
     if (exif.size() + 8 > 0xffff) return;  // (it came from a PNG or a WebP, where it may be larger)
-    part = {0xff, 0xe1};
-    number(part, exif.size() + 8, 2, true);
+    part = {0xff, kMarkerApp1};
+    appendBigEndian(part, exif.size() + 8, 2);
     part.insert(part.end(), {'E', 'x', 'i', 'f', 0, 0});
     part.insert(part.end(), exif.begin(), exif.end());
     // After the JFIF header, which goes first.
-    const size_t at = file[2] == 0xff && file[3] == 0xe0 ? 4 + (size_t(file[4]) << 8 | file[5]) : 2;
+    const size_t at = file[2] == 0xff && file[3] == kMarkerApp0 ? 4 + (size_t(file[4]) << 8 | file[5]) : 2;
     file.insert(file.begin() + at, part.begin(), part.end());
   } else if (ext == L"png") {
-    number(part, exif.size(), 4, true);
+    appendBigEndian(part, exif.size(), 4);
     part.insert(part.end(), {'e', 'X', 'I', 'f'});
     part.insert(part.end(), exif.begin(), exif.end());
-    number(part, crc32(&part[4], part.size() - 4), 4, true);
-    file.insert(file.begin() + 8 + 25, part.begin(), part.end());  // after IHDR
+    appendBigEndian(part, crc32(&part[4], part.size() - 4), 4);
+    file.insert(file.begin() + kPngIhdrEnd, part.begin(), part.end());
   } else if (ext == L"webp") {
     // An extended WebP: its header says what comes, then the picture and the EXIF.
     part = {'R', 'I', 'F', 'F'};
-    number(part, 4 + 18 + (file.size() - 12) + 8 + exif.size() + (exif.size() & 1), 4, false);
+    appendLittleEndian(part, 4 + 18 + (file.size() - 12) + 8 + exif.size() + (exif.size() & 1), 4);
     part.insert(part.end(), {'W', 'E', 'B', 'P', 'V', 'P', '8', 'X', 10, 0, 0, 0});
-    number(part, 0x08 | (opaque ? 0 : 0x10), 4, false);
-    number(part, px.w - 1, 3, false);
-    number(part, px.h - 1, 3, false);
+    constexpr size_t kHasExif = 0x08, kHasAlpha = 0x10;  // VP8X's flags
+    appendLittleEndian(part, kHasExif | (opaque ? 0 : kHasAlpha), 4);
+    appendLittleEndian(part, px.w - 1, 3);
+    appendLittleEndian(part, px.h - 1, 3);
     part.insert(part.end(), file.begin() + 12, file.end());
     part.insert(part.end(), {'E', 'X', 'I', 'F'});
-    number(part, exif.size(), 4, false);
+    appendLittleEndian(part, exif.size(), 4);
     part.insert(part.end(), exif.begin(), exif.end());
     if (exif.size() & 1) part.push_back(0);
     file = std::move(part);
   }
 }
 
-void option(IPropertyBag2* bag, const wchar_t* name, VARIANT& v) {
+void writeOption(IPropertyBag2* bag, const wchar_t* name, VARIANT& v) {
   PROPBAG2 p{};
   p.pstrName = const_cast<wchar_t*>(name);
   bag->Write(1, &p, &v);
 }
 
 // A JPEG, PNG, BMP or TIFF in memory. A photo with no transparency is written without an alpha
-// channel, as it most likely was.
+// channel, as it most likely was. In a JPEG, which has none, what shows through is white, as on the cards.
 bool encodeWic(const Upright& px, bool opaque, const std::wstring& ext, Bytes& out) {
   const bool jpeg = jpegExt(ext), bmp = ext == L"bmp";
+  if (jpeg && !opaque) {
+    Upright paper = px;
+    layOnWhite(paper.bgra);
+    return encodeWic(paper, true, ext, out);
+  }
   const GUID container = jpeg            ? GUID_ContainerFormatJpeg
                          : ext == L"png" ? GUID_ContainerFormatPng
                          : bmp           ? GUID_ContainerFormatBmp
@@ -338,14 +353,14 @@ bool encodeWic(const Upright& px, bool opaque, const std::wstring& ext, Bytes& o
   if (jpeg) {
     v.vt = VT_R4;
     v.fltVal = kJpegQuality;
-    option(bag.Get(), L"ImageQuality", v);
+    writeOption(bag.Get(), L"ImageQuality", v);
     v.vt = VT_UI1;
     v.bVal = WICJpegYCrCbSubsampling444;
-    option(bag.Get(), L"JpegYCrCbSubsampling", v);
+    writeOption(bag.Get(), L"JpegYCrCbSubsampling", v);
   } else if (bmp && !opaque) {
     v.vt = VT_BOOL;
     v.boolVal = VARIANT_TRUE;
-    option(bag.Get(), L"EnableV5Header32bppBGRA", v);
+    writeOption(bag.Get(), L"EnableV5Header32bppBGRA", v);
   }
   const GUID want = jpeg || opaque ? GUID_WICPixelFormat24bppBGR : GUID_WICPixelFormat32bppBGRA;
   WICPixelFormatGUID format = want;
@@ -371,7 +386,7 @@ bool encodeWic(const Upright& px, bool opaque, const std::wstring& ext, Bytes& o
 
 // Writes the pixels, with `photo`'s EXIF, to a temporary file beside `dest`, flushed to disk, and only
 // then puts it in `dest`'s place, so a failure leaves `dest` as it was.
-std::wstring write(const Upright& px, const std::wstring& dest, const std::wstring& photo) {
+std::wstring writePhoto(const Upright& px, const std::wstring& dest, const std::wstring& photo) {
   Bytes file;
   try {
     const std::wstring ext = extensionOf(dest);
@@ -379,18 +394,18 @@ std::wstring write(const Upright& px, const std::wstring& dest, const std::wstri
     for (size_t i = 3; i < px.bgra.size() && opaque; i += 4) opaque = px.bgra[i] == 255;
     if (!(ext == L"webp" ? encodeWebpLossless(px.bgra.data(), px.w, px.h, size_t(px.w) * 4, file)
                          : encodeWic(px, opaque, ext, file)))
-      return L"no se pudo convertir";
+      return say::notConverted();
     Bytes exif = rawExif(photo);
     tidyExif(exif);
     addExif(file, exif, ext, px, opaque);
   } catch (const std::bad_alloc&) {
-    return L"no alcanzó la memoria";
+    return say::notEnoughMemory();
   }
   const std::wstring temp = tempFor(dest);
   DWORD error = writeFile(temp, file.data(), file.size());
   if (!error) error = put(temp, dest);
   if (!error) return L"";
-  remove(temp);
+  removeFile(temp);
   return winError(error);
 }
 
@@ -431,6 +446,31 @@ bool animated(const std::wstring& photo) {
   return moves;
 }
 
+bool severalPages(const std::wstring& photo) {
+  const std::wstring ext = extensionOf(photo);
+  if (ext != L"tif" && ext != L"tiff") return false;
+  IWICImagingFactory* f = wicFactory();
+  ComPtr<IWICBitmapDecoder> decoder;
+  UINT count = 0, pages = 0;
+  if (!f || FAILED(f->CreateDecoderFromFilename(longPath(photo).c_str(), nullptr, GENERIC_READ,
+                                                WICDecodeMetadataCacheOnDemand, &decoder)) ||
+      FAILED(decoder->GetFrameCount(&count)))
+    return false;
+  for (UINT i = 0; i < count && pages < 2; i++) {
+    ComPtr<IWICBitmapFrameDecode> frame;
+    ComPtr<IWICMetadataQueryReader> tags;
+    PROPVARIANT kind;
+    PropVariantInit(&kind);
+    if (FAILED(decoder->GetFrame(i, &frame))) continue;
+    // (A small copy of another page, or a mask of what is transparent in it, is no page.)
+    constexpr ULONG kSmallCopy = 1, kMask = 4;
+    if (SUCCEEDED(frame->GetMetadataQueryReader(&tags))) tags->GetMetadataByName(L"/ifd/{ushort=254}", &kind);
+    if (kind.vt != VT_UI4 || !(kind.ulVal & (kSmallCopy | kMask))) pages++;
+    PropVariantClear(&kind);
+  }
+  return pages > 1;
+}
+
 std::wstring backupOf(const std::wstring& photo) { return folderOf(photo) + L"\\" + kFolder + L"\\" + nameOf(photo); }
 
 bool hasBackup(const std::wstring& photo) {
@@ -442,11 +482,12 @@ bool hasBackup(const std::wstring& photo) {
 }
 
 std::wstring replace(const std::wstring& photo, const Upright& pixels) {
-  if (!writable(extensionOf(photo))) return L"Chrono no puede escribir este formato: guardá una copia.";
-  if (keptByChrono(photo)) return L"Esta es una original que guarda Chrono: guardá una copia.";
-  if (animated(photo)) return L"Guardar le quitaría la animación a esta foto: guardá una copia.";
+  if (!writable(extensionOf(photo))) return say::formatNotWritable();
+  if (keptByChrono(photo)) return say::isKeptOriginal();
+  if (animated(photo)) return say::wouldLoseMotion();
+  if (severalPages(photo)) return say::wouldLosePages();
   const std::wstring backup = backupOf(photo), folder = folderOf(backup);
-  auto unkept = [](DWORD error) { return L"No se pudo guardar la original: " + winError(error); };
+  auto unkept = [](DWORD error) { return say::with(say::cannotKeepOriginal, winError(error)); };
   bool kept = false, own = true;
   if (const DWORD error = exists(backup, kept)) return unkept(error);
   if (kept)
@@ -463,20 +504,20 @@ std::wstring replace(const std::wstring& photo, const Upright& pixels) {
     const DWORD attributes = GetFileAttributesW(longPath(folder).c_str());
     if (attributes != INVALID_FILE_ATTRIBUTES)
       SetFileAttributesW(longPath(folder).c_str(), attributes | FILE_ATTRIBUTE_HIDDEN);
-    if (const DWORD error = copy(photo, backup)) {
+    if (const DWORD error = copyOver(photo, backup)) {
       RemoveDirectoryW(longPath(folder).c_str());  // (only when it is empty)
       return unkept(error);
     }
   }
   const std::wstring record = recordOf(backup);
-  if (const std::wstring error = write(pixels, photo, photo); !error.empty()) {
+  if (const std::wstring error = writePhoto(pixels, photo, photo); !error.empty()) {
     // The photo is as it was: the copy just made is no original of anything.
     if (!kept) {
-      remove(backup);
-      remove(record);
+      removeFile(backup);
+      removeFile(record);
       RemoveDirectoryW(longPath(folder).c_str());
     }
-    return L"No se pudo guardar la foto: " + error;
+    return say::with(say::cannotSavePhoto, error);
   }
   // Without its record the original would pass for one from before them, which is trusted, and with
   // an older one for another photo's.
@@ -484,17 +525,17 @@ std::wstring replace(const std::wstring& photo, const Upright& pixels) {
   DWORD noted = stampOf(photo, stamp);
   const std::string text = std::to_string(stamp.size) + " " + std::to_string(stamp.date);
   if (!noted) noted = writeFile(record, text.data(), text.size());
-  if (noted) remove(record);
+  if (noted) removeFile(record);
   return L"";
 }
 
 std::wstring restore(const std::wstring& photo) {
   if (!writable(extensionOf(photo)) || keptByChrono(photo) || !hasBackup(photo))
-    return L"Esta foto no tiene una original guardada.";
+    return say::noOriginal();
   const std::wstring backup = backupOf(photo);
-  if (const DWORD error = copy(backup, photo)) return L"No se pudo volver a la original: " + winError(error);
-  remove(backup);
-  remove(recordOf(backup));
+  if (const DWORD error = copyOver(backup, photo)) return say::with(say::cannotRestore, winError(error));
+  removeFile(backup);
+  removeFile(recordOf(backup));
   // Only once it is empty: other photos of the folder may keep their originals there.
   RemoveDirectoryW(longPath(folderOf(backup)).c_str());
   return L"";
@@ -502,10 +543,10 @@ std::wstring restore(const std::wstring& photo) {
 
 std::wstring saveCopy(const std::wstring& photo, const Upright& pixels, const std::wstring& dest) {
   if (sameOnDisk(photo, dest) || sameOnDisk(backupOf(photo), dest))
-    return L"Elegí otro nombre: para reemplazar la foto usá Guardar.";
-  if (!writable(extensionOf(dest))) return L"Elegí JPG, PNG, WebP, BMP o TIFF.";
-  const std::wstring error = write(pixels, dest, photo);
-  return error.empty() ? L"" : L"No se pudo guardar la copia: " + error;
+    return say::nameOfEdited();
+  if (!writable(extensionOf(dest))) return say::pickFormat();
+  const std::wstring error = writePhoto(pixels, dest, photo);
+  return error.empty() ? L"" : say::with(say::cannotSaveCopy, error);
 }
 
 }  // namespace edit

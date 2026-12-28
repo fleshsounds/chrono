@@ -45,6 +45,14 @@ struct Jelly {
   double sx = 0, sy = 0, vx = 0, vy = 0, base = 1;
 };
 
+// The jelly's spring: how hard it pulls toward its stretch and how much that is damped (less on the
+// way home, where it wobbles more).
+constexpr double kJellyPull = 320, kJellyDamping = 13, kHomeJellyDamping = 10;
+// The speeds (px per ms) at which it is stretched all it can be, across and along.
+constexpr double kFullStretchX = 1.4, kFullStretchY = 1.1;
+constexpr double kLifted = 1.03;      // its size while dragged
+constexpr double kLongestStepMs = 32;  // a late frame moves it no further than this
+
 struct Reach {
   double x, y;
 };
@@ -55,14 +63,14 @@ inline double within(double v, double m) { return std::max(-m, std::min(m, v)); 
 // One frame of the jelly while dragged at `speedX`, `speedY` (px per ms): it stretches along the
 // move, its tail lagging, and wobbles when it stops. `dt` in ms.
 inline void stretch(Jelly& j, double speedX, double speedY, double dt, bool block) {
-  const double k = std::min(dt, 32.0) / 1000;
+  const double k = std::min(dt, kLongestStepMs) / 1000;
   const Reach m = reach(block);
-  const double tx = within(speedX * m.x / 1.4, m.x), ty = within(speedY * m.y / 1.1, m.y);
-  j.vy += (320 * (ty - j.sy) - 13 * j.vy) * k;
+  const double tx = within(speedX * m.x / kFullStretchX, m.x), ty = within(speedY * m.y / kFullStretchY, m.y);
+  j.vy += (kJellyPull * (ty - j.sy) - kJellyDamping * j.vy) * k;
   j.sy += j.vy * k;
-  j.vx += (320 * (tx - j.sx) - 13 * j.vx) * k;
+  j.vx += (kJellyPull * (tx - j.sx) - kJellyDamping * j.vx) * k;
   j.sx += j.vx * k;
-  j.base += (1.03 - j.base) * 0.25;
+  j.base += (kLifted - j.base) * 0.25;
 }
 
 // Its scale on each axis: longer where it stretches, thinner across.
@@ -75,23 +83,24 @@ inline void jellyScale(const Jelly& j, float& x, float& y) {
 // Let go away from the bar (or Escape), it flies home on a spring, starting with the speed it was
 // let go with and stretching along its flight. At most kHome seconds, then it is home.
 constexpr double kHome = 0.6;
+constexpr double kHomePull = 200, kHomeDamping = 20;  // the way home's spring
 struct Home {
   double x = 0, y = 0, vx = 0, vy = 0;  // where it is, from home (px), and how fast it goes (px/s)
   Jelly jelly;
 };
 // One frame of the way home (`dt` in ms); true once it is still at home.
 inline bool homeward(Home& h, double dt, bool block) {
-  const double k = std::min(32.0, dt) / 1000;
-  h.vx += (-200 * h.x - 20 * h.vx) * k;
-  h.vy += (-200 * h.y - 20 * h.vy) * k;
+  const double k = std::min(kLongestStepMs, dt) / 1000;
+  h.vx += (-kHomePull * h.x - kHomeDamping * h.vx) * k;
+  h.vy += (-kHomePull * h.y - kHomeDamping * h.vy) * k;
   h.x += h.vx * k;
   h.y += h.vy * k;
   const Reach m = reach(block);
-  const double tx = within(h.vx / 1000 * m.x / 1.4, m.x), ty = within(h.vy / 1000 * m.y / 1.1, m.y);
+  const double tx = within(h.vx / 1000 * m.x / kFullStretchX, m.x), ty = within(h.vy / 1000 * m.y / kFullStretchY, m.y);
   Jelly& j = h.jelly;
-  j.vx += (320 * (tx - j.sx) - 10 * j.vx) * k;
+  j.vx += (kJellyPull * (tx - j.sx) - kHomeJellyDamping * j.vx) * k;
   j.sx += j.vx * k;
-  j.vy += (320 * (ty - j.sy) - 10 * j.vy) * k;
+  j.vy += (kJellyPull * (ty - j.sy) - kHomeJellyDamping * j.vy) * k;
   j.sy += j.vy * k;
   j.base += (1 - j.base) * 0.1;
   return std::hypot(h.x, h.y) < 0.5 && std::hypot(h.vx, h.vy) < 15 && std::fabs(j.sx) + std::fabs(j.sy) < 0.003 &&

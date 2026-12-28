@@ -1,5 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
-project(Chrono VERSION 2.0.2 LANGUAGES C CXX RC)
+project(Chrono VERSION 2.1.0 LANGUAGES C CXX RC)
+
+set_source_files_properties(res/chrono.rc PROPERTIES OBJECT_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/res/chrono.ico")
 
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -31,7 +33,7 @@ target_include_directories(celt PUBLIC third_party/opus/include third_party/opus
 target_compile_definitions(celt PRIVATE OPUS_BUILD USE_ALLOCA)
 target_compile_options(celt PRIVATE /w /Gy)
 # The editor's shaders, each entry point of src/edit.hlsl a header with its bytes.
-foreach(shader vertex base copy blur finish)
+foreach(shader vertex premultiplied base copy blur finish)
   set(profile ps_4_0)
   if(shader STREQUAL vertex)
     set(profile vs_4_0)
@@ -54,6 +56,9 @@ add_executable(Chrono WIN32
   src/viewer_edit.cpp
   ${EDIT_SHADERS}
   src/image.cpp
+  src/svg.cpp
+  src/animation.cpp
+  src/reel.cpp
   src/photo_card.cpp
   src/giant.cpp
   src/library.cpp
@@ -70,15 +75,18 @@ add_executable(Chrono WIN32
   src/mpv.cpp
   src/player.cpp
   src/media.cpp
+  src/measure.cpp
   src/viewer_ui.cpp
   src/settings.cpp
   src/sounds.cpp
   src/opus.cpp
   src/library_about.cpp
   src/store.cpp
+  src/library_file.cpp
   src/thumbs.cpp
   src/shapes.cpp
   src/library_mosaic.cpp
+  src/listing.cpp
   src/viewer.cpp
   src/viewer_draw.cpp
   src/viewer_video.cpp
@@ -93,7 +101,7 @@ target_compile_options(Chrono PRIVATE /utf-8 /W3 /permissive- /EHsc /Zc:__cplusp
 target_compile_definitions(Chrono PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN
   CHRONO_VERSION="${PROJECT_VERSION}")
 target_link_libraries(Chrono PRIVATE celt
-  d3d11 dxgi d2d1 dxguid dwrite dcomp windowscodecs dwmapi shlwapi shcore ole32 shell32 user32 gdi32 advapi32 avrt)
+  d3d11 dxgi d2d1 dxguid dwrite dcomp windowscodecs dwmapi shlwapi shcore ole32 shell32 user32 gdi32 advapi32 avrt imm32)
 
 # The video engine goes beside Chrono.exe (an LGPL build of libmpv, put in vendor/: see the README).
 add_custom_command(TARGET Chrono POST_BUILD COMMAND ${CMAKE_COMMAND} -E copy_if_different
@@ -104,11 +112,18 @@ add_executable(capture tools/capture.cpp)
 target_compile_definitions(capture PRIVATE UNICODE _UNICODE)
 target_link_libraries(capture PRIVATE d3d11 dxgi windowscodecs ole32 user32)
 
-# Test tool (not part of Chrono): the editor's arithmetic, its engine and the files it writes,
-# without a window.
+# Test tool (not part of Chrono): runs a program as on a very weak PC.
+add_executable(weak tools/weak.cpp)
+target_compile_options(weak PRIVATE /utf-8 /W3 /permissive- /EHsc)
+target_compile_definitions(weak PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
+
+# Test tool (not part of Chrono): the editor's arithmetic, its engine and the files it writes, how
+# folders are listed, how library.json is read and kept, and the text field's keys, without a window.
 add_executable(edit-check tools/edit-check.cpp src/edit_files.cpp src/edit_render.cpp ${EDIT_SHADERS}
-  src/gfx.cpp src/image.cpp src/photo_card.cpp src/webp.cpp)
+  src/gfx.cpp src/image.cpp src/svg.cpp src/animation.cpp src/reel.cpp src/photo_card.cpp src/webp.cpp
+  src/widgets.cpp src/library_file.cpp)
 target_include_directories(edit-check PRIVATE src ${CMAKE_BINARY_DIR})
 target_compile_options(edit-check PRIVATE /utf-8 /W3 /permissive- /EHsc /Zc:__cplusplus)
 target_compile_definitions(edit-check PRIVATE UNICODE _UNICODE NOMINMAX WIN32_LEAN_AND_MEAN)
-target_link_libraries(edit-check PRIVATE d3d11 dxgi d2d1 dxguid dwrite dcomp windowscodecs shlwapi ole32 user32)
+target_link_libraries(edit-check PRIVATE d3d11 dxgi d2d1 dxguid dwrite dcomp windowscodecs shlwapi ole32 user32
+  imm32)
